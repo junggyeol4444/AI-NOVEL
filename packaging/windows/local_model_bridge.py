@@ -19,6 +19,11 @@ import sys
 import time
 import re
 
+if not getattr(sys, 'frozen', False):
+    # Sibling module; PyInstaller bundles it automatically when frozen.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import prose_craft  # noqa: E402
+
 
 MODEL_NAME = 'SmolLM2-135M-Instruct-Q4_K_M.gguf'
 MODEL_PROTO = 'anf-local-scene-v1'
@@ -45,6 +50,8 @@ def bundled_files() -> tuple[Path, Path]:
 COMPLETION_NAMES = ('llama-completion.exe', 'llama-completion')
 GPU_LAYER_WORDS = ('auto', 'all')
 REASONING_WORDS = ('on', 'off', 'auto')
+ON_OFF = ('on', 'off')
+CANDIDATE_RANGE = (1, 4)
 CTX_SIZE_RANGE = (2048, 131072)
 PREDICT_RANGE = (128, 8192)
 
@@ -53,10 +60,11 @@ class BridgeOptions:
     """Parsed, validated command-line options (no author text inside)."""
 
     __slots__ = ('gguf', 'runtime', 'gpu_layers', 'ctx_size', 'predict',
-                 'reasoning', 'list_devices')
+                 'reasoning', 'craft', 'candidates', 'revise', 'list_devices')
 
     def __init__(self, gguf=None, runtime=None, gpu_layers=None,
                  ctx_size=None, predict=None, reasoning=None,
+                 craft='off', candidates=1, revise='off',
                  list_devices=False):
         self.gguf = gguf
         self.runtime = runtime
@@ -64,6 +72,9 @@ class BridgeOptions:
         self.ctx_size = ctx_size
         self.predict = predict
         self.reasoning = reasoning
+        self.craft = craft
+        self.candidates = candidates
+        self.revise = revise
         self.list_devices = list_devices
 
 
@@ -131,6 +142,14 @@ def parse_bridge_arguments(args: list[str]) -> BridgeOptions:
             if value not in REASONING_WORDS:
                 raise ValueError('invalid reasoning setting')
             options.reasoning = value
+        elif key in ('--craft', '--revise'):
+            # Web-novel style rules / chunk revision pass (prose_craft.py).
+            if value not in ON_OFF:
+                raise ValueError('invalid on/off setting')
+            setattr(options, key[2:], value)
+        elif key == '--candidates':
+            # Best-of-N opening: N independent samples, keep the best.
+            options.candidates = _checked_int(value, CANDIDATE_RANGE)
         else:
             raise ValueError('unknown option')
     return options
@@ -840,6 +859,107 @@ def build_continuation_context(canon: str, goal: str, conflict: str,
         '작품 설정:\n' + canon[:650])
 
 
+# ---------------------------------------------------------------------------
+# 3단계 필력 보조: 후보 중 고르기, 조각 고쳐 쓰기, 회차 끝 강화.
+# 모두 같은 로컬 모델의 실제 출력만 쓰며, 검사를 통과하지 못하면 원래 원고를 둡니다.
+# ---------------------------------------------------------------------------
+_REVISION_LABEL = re.compile(r'^\s*(?:고친 원고|수정본|교정본)\s*:\s*', re.M)
+
+
+def _clean_candidate(raw: str) -> str | None:
+    try:
+        text = validate_clean_manuscript(raw)
+    except ValueError:
+        return None
+    text = _REVISION_LABEL.sub('', text).strip()
+    if '고칠 점:' in text or not text:
+        return None
+    return text
+
+
+def pick_best_opening(first: str, prompt: str, extra: int, invoke, *,
+                      deadline: float, clock=time.monotonic) -> str:
+    best, best_score = first, prose_craft.craft_score(first)
+    for _ in range(extra):
+        remaining = deadline - clock()
+        # Keep at least 60% of the scene budget for the rest of the episode.
+        if remaining < 300:
+            break
+        try:
+            candidate = _clean_candidate(invoke(prompt, remaining))
+        except (ValueError, subprocess.TimeoutExpired):
+            continue
+        if candidate is None:
+            continue
+        score = prose_craft.craft_score(candidate)
+        if score > best_score:
+            best, best_score = candidate, score
+    return best
+
+
+def revise_manuscript(draft: str, names: list[str], invoke, *,
+                      deadline: float, clock=time.monotonic,
+                      chunk_chars: int = 1000, min_chars: int = 0) -> str:
+    chunks = prose_craft.split_for_revision(draft, chunk_chars)
+    revised = []
+    for chunk in chunks:
+        metrics = prose_craft.craft_metrics(chunk)
+        remaining = deadline - clock()
+        if remaining < 90 or prose_craft.craft_score(chunk) >= 97:
+            revised.append(chunk)
+            continue
+        budget = str(min(PREDICT_RANGE[1],
+                         max(512, prose_craft.nonspace(chunk) * 2)))
+        try:
+            candidate = _clean_candidate(invoke(
+                prose_craft.revision_prompt(chunk, metrics), remaining,
+                budget, prose_craft.REVISION_SYSTEM))
+        except (ValueError, subprocess.TimeoutExpired):
+            candidate = None
+        if candidate is not None and prose_craft.accept_revision(
+                chunk, candidate, names=names):
+            revised.append(candidate)
+        else:
+            revised.append(chunk)
+    result = '\n\n'.join(revised)
+    # Never let polishing push a complete episode under its length target.
+    if prose_craft.nonspace(result) < min_chars:
+        return draft
+    return result
+
+
+def strengthen_ending(draft: str, context: str, invoke, *, deadline: float,
+                      target: int | None, clock=time.monotonic,
+                      attempts: int = 2) -> str:
+    if prose_craft.ending_hook_score(draft) >= 6:
+        return draft
+    paras = prose_craft.paragraphs(draft)
+    if len(paras) < 4:
+        return draft
+    body = '\n\n'.join(paras[:-2])
+    minimum = ((target * 9 + 9) // 10) if target else 0
+    best = draft
+    best_hook = prose_craft.ending_hook_score(draft)
+    base_score = prose_craft.craft_score(draft)
+    for _ in range(attempts):
+        remaining = deadline - clock()
+        if remaining < 90:
+            break
+        try:
+            ending = _clean_candidate(invoke(
+                prose_craft.ending_prompt(context, body), remaining))
+        except (ValueError, subprocess.TimeoutExpired):
+            continue
+        if ending is None or repeats_existing_passage(ending, body):
+            continue
+        candidate = body + '\n\n' + ending
+        hook = prose_craft.ending_hook_score(candidate)
+        if (hook > best_hook and prose_craft.nonspace(candidate) >= minimum
+                and prose_craft.craft_score(candidate) >= base_score - 2):
+            best, best_hook = candidate, hook
+    return best
+
+
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
     llama, model = bundled_files()
@@ -940,6 +1060,17 @@ def main(argv=None) -> int:
         # prompt/format labels that appeared in actual malformed GUI drafts.
         system_prompt, prompt = build_story_prompts(
             canon, goal, conflict, place, style_bible, characters)
+        genre = req.get('genre')
+        if genre is not None and (type(genre) is not str or len(genre) > 100):
+            raise ValueError('invalid genre')
+        craft_on = options.craft == 'on' and options.gguf is not None
+        if craft_on and genre is None:
+            # Older callers send no genre: look for genre words in the
+            # author's own settings (first matching preset wins).
+            genre = prose_craft.resolve_genre(canon[:3000] + ' ' + style_bible[:2000])
+        if craft_on:
+            # Web-novel rules + optional genre style (prose_craft.py).
+            system_prompt = prose_craft.craft_system_prompt(system_prompt, genre)
         # Keep the previously verified non-interactive Windows runtime path.
         # A longer Qwen scene budget is still subject to the native timeout.
         # Verified against b11624 Windows CPU runtime: the minimal
@@ -971,12 +1102,15 @@ def main(argv=None) -> int:
         env['PATH'] = str(llama.parent) + os.pathsep + env.get('PATH', '')
         deadline = time.monotonic() + native_timeout
         def invoke_native(scene_prompt: str, timeout: float,
-                          budget_override: str | None = None) -> str:
+                          budget_override: str | None = None,
+                          system_override: str | None = None) -> str:
             # Every attempt shares the existing scene deadline. Qwen's
             # heap-corruption-only recovery reuses these EXACT model weights.
             bounded_deadline = min(deadline, time.monotonic() + max(1, timeout))
             return run_native_with_heap_crash_recovery(
-                llama, model, system_prompt, scene_prompt,
+                llama, model,
+                system_override if system_override is not None else system_prompt,
+                scene_prompt,
                 budget_override if budget_override is not None else prediction_budget,
                 bounded_deadline, env,
                 bundled_fixture=is_bundled_qa_model,
@@ -1050,6 +1184,14 @@ def main(argv=None) -> int:
                         break
             else:
                 raise
+        if (is_selected_longform_model and options.candidates > 1
+                and options.gguf is not None):
+            # Best-of-N opening: extra independent samples of the SAME prompt
+            # and model. Only fully validated real model text is compared;
+            # the highest prose_craft score wins. Skipped when time is short.
+            draft = pick_best_opening(
+                draft, prompt, options.candidates - 1, invoke_native,
+                deadline=deadline)
         # A Korean-capable user-selected Qwen model sometimes returns an early
         # EOS after ~775 characters even when asked for ~5000. Continue only
         # actual model prose under the existing single 400-second deadline.
@@ -1070,6 +1212,20 @@ def main(argv=None) -> int:
         # user-requested 5000-character scene. Reject the partial as
         # incomplete; never report or silently persist it as success.
         stage = 'text_validation'
+        draft = enforce_actual_scene_target(draft, target)
+        if is_selected_longform_model and options.revise == 'on':
+            # Chunk-by-chunk rewrite by the SAME model; a chunk is replaced
+            # only when length, names and the prose_craft score all hold.
+            draft = revise_manuscript(
+                draft, characters, invoke_native, deadline=deadline,
+                min_chars=((target * 9 + 9) // 10) if target else 0)
+        if craft_on:
+            # Re-write a weak episode ending (summary/moral/sleep) when time
+            # remains; accept only a stronger hook at full length.
+            draft = strengthen_ending(
+                draft, build_continuation_context(
+                    canon, goal, conflict, place, style_bible, characters),
+                invoke_native, deadline=deadline, target=target)
         draft = enforce_actual_scene_target(draft, target)
         response = {'protocol': MODEL_PROTO, 'draft': draft,
                     **scene_identity}

@@ -611,7 +611,8 @@ def run_auto_novel(
                 safe_text(goal)[:2000], safe_text(conflict)[:2000],
                 safe_text(place)[:1000], character_names,
                 style_bible=safe_text(active_style_bible),
-                target_chars=allocated_scene_chars)
+                target_chars=allocated_scene_chars,
+                genre=genre[:100] or None)
             calls += 1
             draft = draft_scene(request, provider).draft
             if not draft.strip():

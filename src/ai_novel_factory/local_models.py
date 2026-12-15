@@ -38,6 +38,8 @@ class SceneDraftRequest:
     # User's per-scene share of the saved episode-length target.
     # Optional to preserve existing provider and fixture compatibility.
     target_chars: int | None = None
+    # Author-saved genre (e.g. "무협"), used only to pick a genre style guide.
+    genre: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,9 @@ def validate_request(request: SceneDraftRequest) -> None:
         raise LocalModelError('invalid characters')
     for name in request.characters:
         _clean(name, label='character', maximum=200)
+    if request.genre is not None and (
+            type(request.genre) is not str or len(request.genre) > 100):
+        raise LocalModelError('invalid genre')
     if request.target_chars is not None and (
             type(request.target_chars) is not int
             or not 1 <= request.target_chars <= 1_000_000):
@@ -118,7 +123,9 @@ def _message(request: SceneDraftRequest) -> dict:
                         'characters': list(request.characters),
                         'style_bible': request.style_bible,
                         **({'target_chars': request.target_chars}
-                           if request.target_chars is not None else {})}}
+                           if request.target_chars is not None else {}),
+                        **({'genre': request.genre}
+                           if request.genre else {})}}
 
 
 class MockSceneProvider:

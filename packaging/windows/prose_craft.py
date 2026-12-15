@@ -1,0 +1,281 @@
+"""웹소설 필력 보조 — 3단계.
+
+모델이 쓴 원고를 직접 고치지 않습니다. 이 모듈은
+1) 모델에게 줄 웹소설 문체 규칙과 장르별 문체 규칙,
+2) AI 말투·번역투·상투 표현·반복을 세는 검사기,
+3) 여러 후보 중 고르거나 고쳐 쓴 문단을 받아들일지 판단하는 점수,
+4) 고쳐 쓰기·회차 끝 다시 쓰기용 프롬프트
+만 제공합니다. 실제 문장은 항상 로컬 모델이 씁니다.
+
+점수는 "흠을 줄이는 방향"을 고르기 위한 기계적 기준이며 문학적 품질 보증이 아닙니다.
+"""
+from __future__ import annotations
+
+import re
+
+# ---------------------------------------------------------------------------
+# 1. 문체 규칙
+# ---------------------------------------------------------------------------
+
+WEBNOVEL_RULES = (
+    '한국 웹소설 연재 문체로 씁니다. '
+    '문단은 한두 문장으로 짧게 끊고, 대사는 따로 한 줄로 씁니다. '
+    '설명이나 요약 대신 인물의 행동, 대사, 감각으로 보여 줍니다. '
+    '번역투(~에 대해, ~을 통해, ~하는 것이었다)와 상투적인 감정 표현을 쓰지 않습니다. '
+    '같은 단어와 같은 문장 끝맺음을 연달아 반복하지 않습니다. '
+    '교훈, 해설, 다음 화 예고, 작가의 말을 쓰지 않습니다. '
+    '회차의 마지막은 다음 화가 궁금해지는 순간에서 끊습니다.'
+)
+
+# 장르 키 -> (표시 이름, 별칭, 문체 규칙)
+GENRE_STYLES = {
+    'murim': ('무협', ('무협', '무림', '정통무협', '신무협'),
+              '무협 문체: 강호, 문파, 내공, 초식 같은 무협 용어를 자연스럽게 씁니다. '
+              '하오체·하게체 같은 고풍스러운 말투와 존칭(사형, 사부, 대협)을 인물 관계에 맞게 씁니다. '
+              '싸움 장면은 초식의 흐름과 몸의 감각을 짧은 문장으로 빠르게 묘사합니다.'),
+    'hyunpan': ('현대판타지', ('현대판타지', '현판', '회귀', '헌터', '게이트', '각성', '귀환'),
+                '현대판타지 문체: 현대 한국의 구체적인 장소와 생활감을 살립니다. '
+                '상태창·메시지 창은 [ ] 안에 짧게 씁니다. '
+                '주인공의 속마음은 냉정하고 짧게, 상황 판단은 빠르게 보여 줍니다.'),
+    'fantasy': ('판타지', ('판타지', '정통판타지', '이세계', '게임판타지', '아카데미'),
+                '판타지 문체: 세계관 설명을 한꺼번에 늘어놓지 않고 사건 속에서 조금씩 드러냅니다. '
+                '마법·검술 묘사는 원리보다 결과와 감각 위주로 씁니다.'),
+    'rofan': ('로맨스판타지', ('로맨스판타지', '로판', '빙의', '악녀', '황궁'),
+              '로맨스판타지 문체: 귀족 사회의 격식 있는 말투(경, 영애, 전하)를 씁니다. '
+              '두 인물 사이의 긴장은 시선, 거리, 말의 날카로움으로 보여 줍니다. '
+              '주인공의 속마음은 재치 있게, 대사는 짧고 날카롭게 씁니다.'),
+    'romance': ('현대로맨스', ('현대로맨스', '로맨스', '현로'),
+                '현대로맨스 문체: 일상적인 대화의 리듬을 살립니다. '
+                '감정은 직접 말하기보다 행동과 망설임으로 보여 줍니다.'),
+    'thriller': ('스릴러·미스터리', ('스릴러', '미스터리', '추리', '공포'),
+                 '스릴러 문체: 단서는 장면 안에 숨기고 바로 설명하지 않습니다. '
+                 '짧은 문장으로 긴장을 쌓고, 문단 끝에 불안한 정보를 하나씩 남깁니다.'),
+}
+
+
+def resolve_genre(value) -> str | None:
+    """'무협', '현판(회귀)', 'rofan' 같은 입력을 장르 키로 바꿉니다."""
+    if type(value) is not str or not value.strip():
+        return None
+    text = value.strip()
+    if text in GENRE_STYLES:
+        return text
+    # 가장 긴 별칭이 이깁니다: "로맨스판타지"가 "판타지"·"로맨스"보다 우선.
+    best_key, best_len = None, 0
+    for key, (_label, aliases, _style) in GENRE_STYLES.items():
+        for alias in aliases:
+            if alias in text and len(alias) > best_len:
+                best_key, best_len = key, len(alias)
+    return best_key
+
+
+def craft_system_prompt(base: str, genre: str | None) -> str:
+    parts = [base.rstrip(), WEBNOVEL_RULES]
+    key = resolve_genre(genre) if genre else None
+    if key is not None:
+        parts.append(GENRE_STYLES[key][2])
+    return ' '.join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 2. AI 말투·흠 검사
+# ---------------------------------------------------------------------------
+
+# 각 항목: (분류, 정규식). 웹소설 독자가 "AI 같다"고 느끼기 쉬운 표현들.
+AI_TELL_PATTERNS = (
+    ('번역투', r'에 대해(?:서)?\b|을 통해(?:서)?|를 통해(?:서)?|함에 있어|에 있어서|하는 것이었다|인 것이었다'),
+    ('번역투', r'그것은 [^.!?\n]{0,30}(?:이었다|였다)\.'),
+    ('상투 감정', r'형언할 수 없는|말로 표현할 수 없는|알 수 없는 감정|묘한 기분|가슴 한(?:켠|편)|심장이 (?:쿵|철렁)|소름이 돋'),
+    ('상투 감정', r'마치 [^.!?\n]{1,40}(?:처럼|듯(?:한|이)?)'),
+    ('막연한 표현', r'무언가가?|어떤 알 수 없는|왠지 모르게|뭔가 모를'),
+    ('요약·해설 결말', r'시작에 불과했다|이렇게 [^.!?\n]{0,30}시작되었다|앞으로 (?:어떤|무슨) 일이|운명의 수레바퀴|새로운 (?:여정|모험)이 시작'),
+    ('메타 표현', r'이 이야기는|독자(?:여러분|들)|다음 (?:장|화)에서|이번 (?:장면|회차)|작가의 말'),
+)
+_COMPILED_TELLS = tuple((kind, re.compile(pattern)) for kind, pattern in AI_TELL_PATTERNS)
+
+_SENTENCE_SPLIT = re.compile(r'(?<=[.!?…])\s+|\n+')
+_QUOTE = re.compile(r'["“]([^"”\n]{1,400})["”]')
+_NON_LETTERS = re.compile(r'[^가-힣A-Za-z0-9]')
+
+
+def nonspace(text: str) -> int:
+    return sum(not ch.isspace() for ch in text)
+
+
+def sentences(text: str) -> list[str]:
+    return [s.strip() for s in _SENTENCE_SPLIT.split(text) if s.strip()]
+
+
+def paragraphs(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r'\n\s*\n|\n', text) if p.strip()]
+
+
+def ai_tell_counts(text: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for kind, pattern in _COMPILED_TELLS:
+        found = len(pattern.findall(text))
+        if found:
+            counts[kind] = counts.get(kind, 0) + found
+    return counts
+
+
+def _ending(sentence: str) -> str:
+    core = sentence.rstrip('"”\'’ .!?…')
+    return core[-2:] if len(core) >= 2 else core
+
+
+def craft_metrics(text: str) -> dict:
+    """원고의 흠을 숫자로 셉니다 (높을수록 나쁜 항목에는 _per_1000 / _share)."""
+    size = max(1, nonspace(text))
+    sents = sentences(text)
+    paras = paragraphs(text)
+    tells = ai_tell_counts(text)
+    normalized = [_NON_LETTERS.sub('', s) for s in sents]
+    long_units = [s for s in normalized if len(s) >= 12]
+    repeated = 1 - len(set(long_units)) / max(1, len(long_units))
+    endings = [_ending(s) for s in sents]
+    # 같은 끝맺음(예: "었다")이 세 문장 이상 연속되는 구간 수
+    same_run = 0
+    run = 1
+    for prev, cur in zip(endings, endings[1:]):
+        run = run + 1 if cur and cur == prev else 1
+        if run == 3:
+            same_run += 1
+    starts = [s[:3] for s in sents]
+    conj_start = sum(s.startswith(('그리고', '하지만', '그러나', '그런데', '그래서'))
+                     for s in starts)
+    dialogue = sum(nonspace(m) for m in _QUOTE.findall(text))
+    para_sizes = [nonspace(p) for p in paras] or [0]
+    return {
+        'nonspace_chars': nonspace(text),
+        'ai_tells': tells,
+        'ai_tells_per_1000': round(sum(tells.values()) * 1000 / size, 2),
+        'repeated_sentence_share': round(repeated, 3),
+        'same_ending_runs': same_run,
+        'conjunction_start_share': round(conj_start / max(1, len(sents)), 3),
+        'dialogue_share': round(dialogue / size, 3),
+        'avg_paragraph_chars': round(sum(para_sizes) / len(para_sizes), 1),
+        'long_paragraphs': sum(1 for n in para_sizes if n > 220),
+        'paragraphs': len(paras),
+        'sentences': len(sents),
+    }
+
+
+def craft_score(text: str) -> float:
+    """흠이 적을수록 높은 점수 (0~100). 후보 선택·고쳐 쓰기 수락용."""
+    m = craft_metrics(text)
+    score = 100.0
+    score -= min(30.0, m['ai_tells_per_1000'] * 6.0)
+    score -= min(25.0, m['repeated_sentence_share'] * 100.0)
+    score -= min(10.0, m['same_ending_runs'] * 1.5)
+    score -= min(8.0, max(0.0, m['conjunction_start_share'] - 0.12) * 60.0)
+    # 웹소설은 짧은 문단 위주
+    score -= min(12.0, max(0.0, m['avg_paragraph_chars'] - 90.0) / 10.0)
+    score -= min(8.0, m['long_paragraphs'] * 1.0)
+    # 대사가 전혀 없거나 대사만 있는 원고 감점
+    dialogue = m['dialogue_share']
+    if dialogue < 0.08:
+        score -= (0.08 - dialogue) * 100.0
+    elif dialogue > 0.65:
+        score -= (dialogue - 0.65) * 60.0
+    return round(max(0.0, score), 2)
+
+
+# ---------------------------------------------------------------------------
+# 3. 회차 끝(후킹) 검사
+# ---------------------------------------------------------------------------
+
+_WEAK_ENDING = re.compile(
+    r'시작에 불과했다|이렇게 [^.!?\n]{0,30}(?:시작되었다|끝났다|흘러갔다)'
+    r'|앞으로 (?:어떤|무슨) 일이|하루가 (?:저물|끝나)|잠이 들었다|평화로운'
+    r'|다짐했다\.?$|생각했다\.?$')
+
+
+def ending_hook_score(text: str) -> float:
+    """마지막 부분이 다음 화를 궁금하게 만드는지 대략 봅니다 (0~10)."""
+    paras = paragraphs(text)
+    if not paras:
+        return 0.0
+    tail = '\n'.join(paras[-2:])
+    last = paras[-1]
+    score = 5.0
+    if _WEAK_ENDING.search(tail):
+        score -= 4.0
+    if re.search(r'["”]\s*$', last):
+        score += 2.0          # 대사로 끊김
+    if re.search(r'[?!…]["”]?\s*$|\.\.\.\s*$', last):
+        score += 1.5          # 질문·놀람·말줄임
+    if re.search(r'^\[.{1,80}\]$', last):
+        score += 2.0          # 상태창·메시지로 끊김
+    if nonspace(last) <= 40:
+        score += 1.0          # 짧고 강한 마지막 줄
+    if nonspace(last) > 200:
+        score -= 2.0
+    return max(0.0, min(10.0, score))
+
+
+# ---------------------------------------------------------------------------
+# 4. 고쳐 쓰기
+# ---------------------------------------------------------------------------
+
+REVISION_SYSTEM = (
+    '당신은 한국 웹소설 전문 교정 작가입니다. 주어진 원고 조각을 같은 사건, 같은 인물, '
+    '같은 순서로 유지한 채 문장만 더 생생하게 다시 씁니다. 새 사건이나 새 인물을 넣지 않고, '
+    '내용을 빼거나 요약하지 않습니다. 고친 원고 본문만 출력합니다.')
+
+
+def revision_prompt(chunk: str, metrics: dict) -> str:
+    problems = []
+    if metrics['ai_tells']:
+        problems.append('AI 같은 상투 표현·번역투(' + ', '.join(sorted(metrics['ai_tells'])) + ')를 자연스러운 한국어로 바꿉니다.')
+    if metrics['avg_paragraph_chars'] > 90 or metrics['long_paragraphs']:
+        problems.append('긴 문단을 한두 문장 단위로 나눕니다.')
+    if metrics['same_ending_runs']:
+        problems.append('"~었다"처럼 같은 끝맺음이 이어지지 않게 문장 길이와 끝을 바꿉니다.')
+    if metrics['repeated_sentence_share'] > 0.05:
+        problems.append('같은 내용을 되풀이한 문장을 줄입니다.')
+    if metrics['conjunction_start_share'] > 0.12:
+        problems.append('"그리고/하지만"으로 시작하는 문장을 줄입니다.')
+    if not problems:
+        problems.append('문장을 더 생생하게 다듬습니다.')
+    return ('고칠 점:\n- ' + '\n- '.join(problems) + '\n\n원고:\n' + chunk.strip()
+            + '\n\n고친 원고:\n')
+
+
+def split_for_revision(text: str, chunk_chars: int = 1000) -> list[str]:
+    """문단 경계를 지키며 원고를 대략 chunk_chars(공백 제외) 단위로 나눕니다."""
+    chunks, current, size = [], [], 0
+    for para in paragraphs(text):
+        current.append(para)
+        size += nonspace(para)
+        if size >= chunk_chars:
+            chunks.append('\n\n'.join(current))
+            current, size = [], 0
+    if current:
+        chunks.append('\n\n'.join(current))
+    return chunks
+
+
+def _names_kept(original: str, revised: str, names: list[str]) -> bool:
+    for name in names:
+        name = name.strip()
+        if len(name) >= 2 and name in original and name not in revised:
+            return False
+    return True
+
+
+def accept_revision(original: str, revised: str, *, names: list[str]) -> bool:
+    """고친 조각을 받아들일지: 분량 유지, 인물 이름 유지, 점수 개선."""
+    if not revised or not revised.strip():
+        return False
+    ratio = nonspace(revised) / max(1, nonspace(original))
+    if not 0.9 <= ratio <= 1.3:
+        return False
+    if not _names_kept(original, revised, names):
+        return False
+    return craft_score(revised) > craft_score(original) + 0.5
+
+
+def ending_prompt(context: str, body_before_ending: str) -> str:
+    """회차 끝을 다시 쓰게 할 때 모델에게 줄 이어쓰기 입력."""
+    return (context.rstrip() + '\n\n' + body_before_ending[-900:].strip() + '\n\n')

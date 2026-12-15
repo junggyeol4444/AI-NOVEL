@@ -23,6 +23,7 @@ class CompareModelsTests(unittest.TestCase):
                         'scene_location', 'characters'):
                 self.assertTrue(request[key])
             self.assertEqual(request['target_chars'], 6000)
+            self.assertEqual(request['genre'], scenario['genre'])
 
     def test_bridge_command_for_py_and_exe(self):
         py = cm.bridge_command(Path('b.py'), Path('m.gguf'), Path('/rt'),
@@ -30,6 +31,8 @@ class CompareModelsTests(unittest.TestCase):
         self.assertEqual(py[1:3], ['b.py', '--gguf'])
         self.assertIn('--runtime', py)
         self.assertEqual(py[py.index('--reasoning') + 1], 'off')
+        self.assertEqual(py[py.index('--craft') + 1], 'on')
+        self.assertEqual(py[py.index('--revise') + 1], 'off')
         exe = cm.bridge_command(Path('ANF_Local_Model.exe'), Path('m.gguf'),
                                 None, '0', 4096, 512)
         self.assertEqual(exe[:2], ['ANF_Local_Model.exe', '--gguf'])
@@ -69,6 +72,7 @@ class CompareModelsTests(unittest.TestCase):
         report = cm.format_report(rows, {'gpu-layers': 'auto'})
         self.assertIn('실패: TIMEOUT', report)
         self.assertIn('B__murim.txt', report)
+        self.assertIn('흠 점수', report)
 
 
 if __name__ == '__main__':

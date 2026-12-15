@@ -162,8 +162,12 @@ class AuthoringWorkflowWidget(AuthoringControls, QWidget):
     # Defaults for a 12GB NVIDIA GPU (e.g. RTX 3080 Ti) running a 12~14B
     # Q4 GGUF. "auto" lets llama.cpp keep as many layers in VRAM as fit.
     # Thinking is turned off so reasoning traces never enter the manuscript.
+    # Web-novel craft: genre style rules, best of 2 openings, chunk
+    # revision and ending check (packaging/windows/prose_craft.py).
     GPU_DEFAULT_OPTIONS = ('--gpu-layers', 'auto', '--ctx-size', '8192',
-                           '--predict', '1536', '--reasoning', 'off')
+                           '--predict', '1536', '--reasoning', 'off',
+                           '--craft', 'on', '--candidates', '2',
+                           '--revise', 'on')
 
     def _choose_gpu_runtime(self):
         """Add an author-chosen CUDA llama.cpp folder to the selected GGUF.
@@ -195,7 +199,7 @@ class AuthoringWorkflowWidget(AuthoringControls, QWidget):
         self.approved.setChecked(False)
         self.status.setText(
             'GPU 실행 폴더를 연결했습니다 (VRAM에 맞춰 자동 배치, 문맥 8192, '
-            '1회 생성 1536토큰, 생각 모드 끔). 실행 인수 칸에서 숫자를 바꿀 수 있습니다. '
+            '1회 생성 1536토큰, 생각 모드 끔, 웹소설 문체·후보 2개·고쳐 쓰기 켬). 실행 인수 칸에서 숫자를 바꿀 수 있습니다. '
             '실행 시 별도 승인이 필요합니다.')
 
     def _invalidate_author_review_snapshots(self):

@@ -33,6 +33,8 @@ BRIDGE_TIMEOUT_SECONDS = 1800
 
 sys.path.insert(0, str(ROOT / 'src'))
 from ai_novel_factory.korean_draft_quality import screen_korean_draft  # noqa: E402
+sys.path.insert(0, str(ROOT / 'packaging' / 'windows'))
+import prose_craft  # noqa: E402
 
 _QUOTE = re.compile(r'["“]([^"”]{1,400})["”]')
 
@@ -56,6 +58,10 @@ def prose_metrics(text: str, target_chars: int) -> dict:
         'paragraphs': len(paragraphs),
         'sentences': screen.sentence_units,
         'format_gate_pass': screen.format_gate_pass,
+        'craft_score': prose_craft.craft_score(text),
+        'ai_tells_per_1000': prose_craft.craft_metrics(text)['ai_tells_per_1000'],
+        'ai_tells': prose_craft.ai_tell_counts(text),
+        'ending_hook': prose_craft.ending_hook_score(text),
     }
 
 
@@ -72,20 +78,24 @@ def build_request(scenario: dict, target_chars: int) -> dict:
             'characters': list(scenario['characters']),
             'style_bible': scenario.get('style_bible', ''),
             'target_chars': target_chars,
+            'genre': scenario.get('genre', ''),
         },
     }
 
 
 def bridge_command(bridge: Path, model: Path, runtime: Path | None,
                    gpu_layers: str, ctx_size: int, predict: int,
-                   reasoning: str = 'off') -> list[str]:
+                   reasoning: str = 'off', craft: str = 'on',
+                   candidates: int = 1, revise: str = 'off') -> list[str]:
     head = ([sys.executable, str(bridge)] if bridge.suffix.lower() == '.py'
             else [str(bridge)])
     args = ['--gguf', str(model)]
     if runtime is not None:
         args += ['--runtime', str(runtime)]
     args += ['--gpu-layers', gpu_layers, '--ctx-size', str(ctx_size),
-             '--predict', str(predict), '--reasoning', reasoning]
+             '--predict', str(predict), '--reasoning', reasoning,
+             '--craft', craft, '--candidates', str(candidates),
+             '--revise', revise]
     return head + args
 
 
@@ -122,7 +132,7 @@ def format_report(rows: list[dict], settings: dict) -> str:
     for key, value in settings.items():
         lines.append(f'{key}: {value}')
     lines += ['', '※ 숫자는 참고값입니다. 좋은 글인지는 원고 파일을 직접 읽고 판단하세요.',
-              '※ repeated_*: 반복 비율(낮을수록 좋음), dialogue_share: 대사 비율', '']
+              '※ 반복은 낮을수록, 흠 점수·후킹은 높을수록 좋음 (기계적 기준)', '']
     for row in rows:
         lines.append(f"[{row['model']}] {row['genre']} ({row['scenario']})")
         if not row['ok']:
@@ -135,6 +145,9 @@ def format_report(rows: list[dict], settings: dict) -> str:
                          f" / 구간 반복 {m['repeated_chunk_share']}")
             lines.append(f"  대사 비율 {m['dialogue_share']} / 문단 {m['paragraphs']}"
                          f" / 문장 {m['sentences']} / 형식 검사 {'통과' if m['format_gate_pass'] else '불통과'}")
+            tells = ', '.join(f'{k} {v}' for k, v in sorted(m['ai_tells'].items())) or '없음'
+            lines.append(f"  흠 점수 {m['craft_score']}/100 / AI 말투 {m['ai_tells_per_1000']}개/천자 ({tells})"
+                         f" / 회차 끝 후킹 {m['ending_hook']}/10")
             lines.append(f"  원고: {row['file']}")
         lines.append('')
     return '\n'.join(lines)
@@ -158,6 +171,12 @@ def main(argv=None) -> int:
     parser.add_argument('--predict', type=int, default=1536)
     parser.add_argument('--reasoning', default='off', choices=('off', 'on', 'auto'),
                         help='생각(추론) 모드. 원고에 추론 과정이 섞이지 않게 기본 off')
+    parser.add_argument('--craft', default='on', choices=('on', 'off'),
+                        help='웹소설 문체·장르 규칙 (기본 on)')
+    parser.add_argument('--candidates', type=int, default=1, choices=(1, 2, 3, 4),
+                        help='첫 부분 후보 수 (기본 1: 모델 자체 실력 비교)')
+    parser.add_argument('--revise', default='off', choices=('on', 'off'),
+                        help='조각별 고쳐 쓰기 (기본 off: 모델 자체 실력 비교)')
     ns = parser.parse_args(argv)
 
     data = json.loads(Path(ns.scenarios).read_text(encoding='utf-8'))
@@ -179,7 +198,8 @@ def main(argv=None) -> int:
     for model in models:
         command = bridge_command(Path(ns.bridge), model, runtime,
                                  ns.gpu_layers, ns.ctx_size, ns.predict,
-                                 ns.reasoning)
+                                 ns.reasoning, ns.craft, ns.candidates,
+                                 ns.revise)
         for scenario in scenarios:
             print(f'[실행] {model.name} / {scenario["genre"]}', flush=True)
             result = run_one(command, build_request(scenario, target))
@@ -197,7 +217,9 @@ def main(argv=None) -> int:
 
     settings = {'목표(공백 제외)': f'{target}자', 'runtime': runtime or '기본 CPU',
                 'gpu-layers': ns.gpu_layers, 'ctx-size': ns.ctx_size,
-                'predict': ns.predict, 'reasoning': ns.reasoning}
+                'predict': ns.predict, 'reasoning': ns.reasoning,
+                'craft': ns.craft, 'candidates': ns.candidates,
+                'revise': ns.revise}
     (out / 'report.txt').write_text(format_report(rows, settings), encoding='utf-8')
     (out / 'report.json').write_text(
         json.dumps(rows, ensure_ascii=False, indent=2), encoding='utf-8')
