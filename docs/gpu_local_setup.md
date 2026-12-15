@@ -31,7 +31,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_cuda_runtime.ps1 -Destina
 3. 실행 인수 칸이 아래처럼 바뀝니다.
 
 ```
---gguf '모델 경로.gguf' --runtime 'D:\ANF\cuda-runtime' --gpu-layers auto --ctx-size 8192 --predict 1536
+--gguf '모델 경로.gguf' --runtime 'D:\ANF\cuda-runtime' --gpu-layers auto --ctx-size 8192 --predict 1536 --reasoning off
 ```
 
 4. 실행 승인 체크 후 생성합니다.
@@ -44,6 +44,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_cuda_runtime.ps1 -Destina
 | `--gpu-layers` | VRAM에 올릴 층 수 | `auto`, `all`, 0~999 | `auto` |
 | `--ctx-size` | 한 번에 볼 수 있는 문맥 길이(토큰) | 2048~131072 | 8192 |
 | `--predict` | 한 번에 생성할 최대 토큰 | 128~8192 | 1536 |
+| `--reasoning` | 생각(추론) 모드 | `off`, `on`, `auto` | `off` (추론 과정이 원고에 섞이지 않게) |
 
 - `auto`는 llama.cpp가 VRAM에 맞춰 올릴 수 있는 만큼 GPU에 올립니다.
 - VRAM이 부족해 오류가 나면 `--ctx-size`를 줄이거나 `--gpu-layers`에 숫자를 넣으세요.

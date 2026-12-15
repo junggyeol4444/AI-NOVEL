@@ -46,6 +46,21 @@ class BridgeArgumentTests(unittest.TestCase):
             self.assertEqual(options.ctx_size, 8192)
             self.assertEqual(options.predict, 1536)
 
+    def test_reasoning_option(self):
+        options = bridge.parse_bridge_arguments(
+            ['--gguf', 'x.gguf', '--reasoning', 'off'])
+        self.assertEqual(options.reasoning, 'off')
+        with self.assertRaises(ValueError):
+            bridge.parse_bridge_arguments(['--gguf', 'x.gguf', '--reasoning', 'maybe'])
+
+    def test_reasoning_trace_is_not_manuscript(self):
+        prose = '진하운은 검을 뽑았다. ' * 10
+        for leaked in ('<think>계획을 세운다</think>', '</think>'):
+            with self.subTest(leaked=leaked):
+                with self.assertRaises(ValueError):
+                    bridge.validate_clean_manuscript(leaked + prose)
+        self.assertTrue(bridge.validate_clean_manuscript(prose))
+
     def test_numeric_gpu_layers(self):
         options = bridge.parse_bridge_arguments(
             ['--gguf', 'x.gguf', '--gpu-layers', '35'])
@@ -103,9 +118,14 @@ class NativeCommandTests(unittest.TestCase):
         self.assertEqual(command[command.index('--ctx-size') + 1], '8192')
         self.assertEqual(command[command.index('--predict') + 1], '1536')
 
+    def test_reasoning_passed_to_llama(self):
+        command, _ = self._command(reasoning='off')
+        self.assertEqual(command[command.index('--reasoning') + 1], 'off')
+
     def test_defaults_unchanged_without_gpu_options(self):
         command, _ = self._command()
         self.assertNotIn('--n-gpu-layers', command)
+        self.assertNotIn('--reasoning', command)
         self.assertEqual(command[command.index('--ctx-size') + 1], '4096')
 
     def test_crash_retry_keeps_gpu_options(self):
@@ -172,6 +192,7 @@ class GpuRuntimeGuiTests(unittest.TestCase):
             # The bridge accepts exactly what the GUI wrote.
             options = bridge.parse_bridge_arguments(args)
             self.assertEqual(options.gpu_layers, 'auto')
+            self.assertEqual(options.reasoning, 'off')
 
     def test_rejects_folder_without_completion(self):
         from PySide6.QtWidgets import QFileDialog

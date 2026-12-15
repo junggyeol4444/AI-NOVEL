@@ -1,3 +1,9 @@
+## 모델 비교 — 2단계
+
+- `scripts/compare_models.py`: 여러 GGUF로 같은 장르별 시나리오(무협·현판 회귀·로판) 1화(공백 제외 6,000자)를 써서 원고 .txt와 report.txt로 비교
+- 12GB VRAM용 후보·라이선스: [docs/model_candidates.md](docs/model_candidates.md)
+- 생각(추론) 모델용 `--reasoning off` 인수 추가, 원고에 `<think>` 흔적이 있으면 거부
+
 ## GPU(CUDA) 로컬 실행 — 1단계
 
 - NVIDIA 그래픽카드에서 큰 GGUF 모델을 돌릴 수 있도록 `--runtime`, `--gpu-layers`, `--ctx-size`, `--predict` 실행 인수와 **GPU(CUDA) llama.cpp 폴더 선택** 버튼을 추가했습니다.

@@ -44,6 +44,7 @@ def bundled_files() -> tuple[Path, Path]:
 # ---------------------------------------------------------------------------
 COMPLETION_NAMES = ('llama-completion.exe', 'llama-completion')
 GPU_LAYER_WORDS = ('auto', 'all')
+REASONING_WORDS = ('on', 'off', 'auto')
 CTX_SIZE_RANGE = (2048, 131072)
 PREDICT_RANGE = (128, 8192)
 
@@ -52,15 +53,17 @@ class BridgeOptions:
     """Parsed, validated command-line options (no author text inside)."""
 
     __slots__ = ('gguf', 'runtime', 'gpu_layers', 'ctx_size', 'predict',
-                 'list_devices')
+                 'reasoning', 'list_devices')
 
     def __init__(self, gguf=None, runtime=None, gpu_layers=None,
-                 ctx_size=None, predict=None, list_devices=False):
+                 ctx_size=None, predict=None, reasoning=None,
+                 list_devices=False):
         self.gguf = gguf
         self.runtime = runtime
         self.gpu_layers = gpu_layers
         self.ctx_size = ctx_size
         self.predict = predict
+        self.reasoning = reasoning
         self.list_devices = list_devices
 
 
@@ -122,6 +125,12 @@ def parse_bridge_arguments(args: list[str]) -> BridgeOptions:
             options.ctx_size = _checked_int(value, CTX_SIZE_RANGE)
         elif key == '--predict':
             options.predict = _checked_int(value, PREDICT_RANGE)
+        elif key == '--reasoning':
+            # Thinking models (Qwen3, Gemma 4, HyperCLOVA X SEED Think ...)
+            # must not put their reasoning trace into the manuscript.
+            if value not in REASONING_WORDS:
+                raise ValueError('invalid reasoning setting')
+            options.reasoning = value
         else:
             raise ValueError('unknown option')
     return options
@@ -183,6 +192,9 @@ def validate_clean_manuscript(raw: str) -> str:
         '이어서 쓰는 장면에서 새로 드러난 장애물에 대응하는 행동과',
     )
     if any(fragment in lower for fragment in forbidden):
+        raise ValueError('native console output mixed with draft')
+    # A thinking model's reasoning trace is not manuscript prose.
+    if re.search(r'</?think>|<\|channel\|>|<\|start_of_thought\|>', lower):
         raise ValueError('native console output mixed with draft')
     # Actual Windows2022 Qwen generated multiline role/script metadata:
     # "**시작**", "<날씨: 비가 시작했다>", "**장소:**", "**결과:**".
@@ -280,7 +292,8 @@ def build_native_command(llama: Path, model: Path, system_prompt: str,
                          qwen_crash_recovery: bool = False,
                          bundled_fixture: bool | None = None,
                          gpu_layers: str | None = None,
-                         ctx_size: int | None = None) -> list[str]:
+                         ctx_size: int | None = None,
+                         reasoning: str | None = None) -> list[str]:
     """Use noninteractive GGUF completion for all explicitly selected local models.
 
     The separate completion executable avoids llama-cli's chat shell. It
@@ -329,6 +342,10 @@ def build_native_command(llama: Path, model: Path, system_prompt: str,
                 gpu_layers.isdecimal() and 0 <= int(gpu_layers) <= 999):
             raise ValueError('invalid gpu layer setting')
         common.extend(['--n-gpu-layers', gpu_layers])
+    if reasoning is not None:
+        if reasoning not in REASONING_WORDS:
+            raise ValueError('invalid reasoning setting')
+        common.extend(['--reasoning', reasoning])
     # Every user-approved GGUF now uses exactly the same noninteractive
     # completion executable. The prior non-Qwen fallback launched llama-cli
     # (chat shell), the source of banners and prompt echo in manuscripts.
@@ -350,7 +367,8 @@ def run_native_with_heap_crash_recovery(
         llama: Path, model: Path, system_prompt: str, scene_prompt: str,
         budget: str, deadline: float, env: dict[str, str], *,
         runner=None, clock=None, bundled_fixture: bool | None = None,
-        gpu_layers: str | None = None, ctx_size: int | None = None) -> str:
+        gpu_layers: str | None = None, ctx_size: int | None = None,
+        reasoning: str | None = None) -> str:
     """One bounded same-model retry after Windows heap/access violation.
 
     No fallback model, alternate executable, weaker validation, console echo,
@@ -370,7 +388,7 @@ def run_native_with_heap_crash_recovery(
     command = build_native_command(
         llama, model, system_prompt, scene_prompt, budget,
         bundled_fixture=bundled_fixture, gpu_layers=gpu_layers,
-        ctx_size=ctx_size)
+        ctx_size=ctx_size, reasoning=reasoning)
     proc = call(command)
     bundled = (model.name == MODEL_NAME
                if bundled_fixture is None else bundled_fixture)
@@ -393,7 +411,7 @@ def run_native_with_heap_crash_recovery(
         safe_command = build_native_command(
             llama, model, system_prompt, scene_prompt, budget,
             qwen_crash_recovery=True, bundled_fixture=bundled_fixture,
-            gpu_layers=gpu_layers, ctx_size=ctx_size)
+            gpu_layers=gpu_layers, ctx_size=ctx_size, reasoning=reasoning)
         proc = call(safe_command)
     if proc.returncode != 0:
         # Numeric exit only; never log model output, private prompt or stderr.
@@ -946,7 +964,8 @@ def main(argv=None) -> int:
             if is_bundled_qa_model else 1400)
         command = build_native_command(
             llama, model, system_prompt, prompt, prediction_budget,
-            gpu_layers=options.gpu_layers, ctx_size=options.ctx_size)
+            gpu_layers=options.gpu_layers, ctx_size=options.ctx_size,
+            reasoning=options.reasoning)
         env = {k: os.environ[k] for k in
                ('SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP') if k in os.environ}
         env['PATH'] = str(llama.parent) + os.pathsep + env.get('PATH', '')
@@ -961,7 +980,8 @@ def main(argv=None) -> int:
                 budget_override if budget_override is not None else prediction_budget,
                 bounded_deadline, env,
                 bundled_fixture=is_bundled_qa_model,
-                gpu_layers=options.gpu_layers, ctx_size=options.ctx_size)
+                gpu_layers=options.gpu_layers, ctx_size=options.ctx_size,
+                reasoning=options.reasoning)
         stage = 'native_inference'
         try:
             raw_draft = invoke_native(prompt, deadline - time.monotonic())
