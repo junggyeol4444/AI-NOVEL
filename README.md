@@ -1,3 +1,10 @@
+## GPU(CUDA) 로컬 실행 — 1단계
+
+- NVIDIA 그래픽카드에서 큰 GGUF 모델을 돌릴 수 있도록 `--runtime`, `--gpu-layers`, `--ctx-size`, `--predict` 실행 인수와 **GPU(CUDA) llama.cpp 폴더 선택** 버튼을 추가했습니다.
+- CUDA용 llama.cpp 설치: `scripts/setup_cuda_runtime.ps1`
+- 사용법: [docs/gpu_local_setup.md](docs/gpu_local_setup.md)
+- 검증 범위: Linux CPU 빌드로 인수 전달까지 확인. 실제 Windows + NVIDIA GPU 실행은 미검증.
+
 ## 최신 작업 — 공식 99단계 Windows 실제 실행/종합 회귀 (Linux에서 도구 및 오프라인 회귀만 검증)
 
 - **ANF-REQ-071**: 실제 Windows에서 EXE 실행 및 종합 회귀 결과를 PASS/FAIL/UNVERIFIED로 구분할 수 있는 `scripts/stage99_windows_acceptance.py`, `stage99_partitioned_regression.py`와 단계 지침을 추가.

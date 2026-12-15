@@ -159,6 +159,44 @@ class AuthoringWorkflowWidget(AuthoringControls, QWidget):
             '모델 파일은 업로드되지 않으며 실행 시 별도 승인이 필요합니다. '
             '실제 한국어 글 품질은 모델 성능에 따라 달라집니다.')
 
+    # Defaults for a 12GB NVIDIA GPU (e.g. RTX 3080 Ti) running a 12~14B
+    # Q4 GGUF. "auto" lets llama.cpp keep as many layers in VRAM as fit.
+    GPU_DEFAULT_OPTIONS = ('--gpu-layers', 'auto', '--ctx-size', '8192',
+                           '--predict', '1536')
+
+    def _choose_gpu_runtime(self):
+        """Add an author-chosen CUDA llama.cpp folder to the selected GGUF.
+
+        Nothing is downloaded or installed. Only the folder path and GPU
+        options are added to the run arguments; approval is reset.
+        """
+        from pathlib import Path
+        try:
+            current = shlex.split(self._text('arguments'))
+        except ValueError:
+            current = []
+        if len(current) < 2 or current[0] != '--gguf':
+            self.status.setText('먼저 "소설 집필용 로컬 GGUF 직접 선택"으로 모델을 고르세요.')
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, 'CUDA용 llama.cpp 압축을 푼 폴더 선택')
+        if not folder:
+            return
+        runtime = Path(folder)
+        if (not runtime.is_absolute() or folder.startswith('\\\\')
+                or not any((runtime / name).is_file() for name in
+                           ('llama-completion.exe', 'llama-completion'))):
+            self.status.setText('선택한 폴더에 llama-completion.exe가 없습니다.')
+            return
+        parts = ['--gguf', current[1], '--runtime', str(runtime),
+                 *self.GPU_DEFAULT_OPTIONS]
+        self._set('arguments', ' '.join(shlex.quote(part) for part in parts))
+        self.approved.setChecked(False)
+        self.status.setText(
+            'GPU 실행 폴더를 연결했습니다 (VRAM에 맞춰 자동 배치, 문맥 8192, '
+            '1회 생성 1536토큰). 실행 인수 칸에서 숫자를 바꿀 수 있습니다. '
+            '실행 시 별도 승인이 필요합니다.')
+
     def _invalidate_author_review_snapshots(self):
         """Discard prior author approvals after a direct manuscript/review change.
 

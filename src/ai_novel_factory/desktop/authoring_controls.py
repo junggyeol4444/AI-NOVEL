@@ -71,6 +71,8 @@ class AuthoringControls:
         self._button('choose_model', '로컬 AI 실행 파일 찾기', self._choose_model_executable)
         self._button('choose_gguf', '소설 집필용 로컬 GGUF 직접 선택',
                      self._choose_gguf_model)
+        self._button('choose_gpu_runtime', 'GPU(CUDA) llama.cpp 폴더 선택',
+                     self._choose_gpu_runtime)
         self.approved = QCheckBox('이 로컬 실행 파일의 이번 실행을 승인합니다')
         self.approved.setObjectName('authoringLocalModelApproval')
         self.form.addRow(self.approved)

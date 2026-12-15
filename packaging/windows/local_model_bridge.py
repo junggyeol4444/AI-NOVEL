@@ -1,4 +1,8 @@
-"""Offline console-mode JSON stdin/stdout bridge to bundled llama.cpp CPU runner.
+"""Offline console-mode JSON stdin/stdout bridge to a local llama.cpp runner.
+
+Default: the bundled CPU runtime. Optional: an author-selected llama.cpp
+folder (for example the CUDA build for an NVIDIA GPU) via --runtime, with
+--gpu-layers / --ctx-size / --predict. See docs/gpu_local_setup.md.
 
 Built separately from the GUI executable so Windows stdout/stderr pipes work.
 Uses ONLY sibling portable files; no API key, network, shell or user document
@@ -28,6 +32,99 @@ def root_path() -> Path:
 def bundled_files() -> tuple[Path, Path]:
     folder = root_path()
     return folder / 'runtime' / 'llama-cli.exe', folder / 'models' / MODEL_NAME
+
+
+# ---------------------------------------------------------------------------
+# GPU(CUDA) runtime options.
+#
+# The packaged runtime is a CPU llama.cpp build. An author with an NVIDIA GPU
+# can point the bridge at a separately downloaded CUDA llama.cpp folder and
+# choose how many layers to keep in VRAM. All options are optional and must
+# follow "--gguf PATH" so existing approval/timeout rules still apply.
+# ---------------------------------------------------------------------------
+COMPLETION_NAMES = ('llama-completion.exe', 'llama-completion')
+GPU_LAYER_WORDS = ('auto', 'all')
+CTX_SIZE_RANGE = (2048, 131072)
+PREDICT_RANGE = (128, 8192)
+
+
+class BridgeOptions:
+    """Parsed, validated command-line options (no author text inside)."""
+
+    __slots__ = ('gguf', 'runtime', 'gpu_layers', 'ctx_size', 'predict',
+                 'list_devices')
+
+    def __init__(self, gguf=None, runtime=None, gpu_layers=None,
+                 ctx_size=None, predict=None, list_devices=False):
+        self.gguf = gguf
+        self.runtime = runtime
+        self.gpu_layers = gpu_layers
+        self.ctx_size = ctx_size
+        self.predict = predict
+        self.list_devices = list_devices
+
+
+def find_completion(folder: Path) -> Path | None:
+    for name in COMPLETION_NAMES:
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _checked_runtime_dir(value: str) -> Path:
+    path = Path(value)
+    if (not path.is_absolute() or value.startswith('\\\\')
+            or not path.is_dir() or find_completion(path) is None):
+        raise ValueError('runtime folder rejected')
+    return path.resolve(strict=True)
+
+
+def _checked_int(value: str, bounds: tuple[int, int]) -> int:
+    if not value.isdecimal():
+        raise ValueError('not an integer')
+    number = int(value)
+    if not bounds[0] <= number <= bounds[1]:
+        raise ValueError('out of range')
+    return number
+
+
+def parse_bridge_arguments(args: list[str]) -> BridgeOptions:
+    """Accept [] or --gguf PATH followed by optional GPU/runtime pairs.
+
+    Also accepts "--list-devices --runtime DIR" to show which devices the
+    chosen llama.cpp build can see (no model is loaded, no author data).
+    """
+    if not args:
+        return BridgeOptions()
+    if args[0] == '--list-devices':
+        if len(args) != 3 or args[1] != '--runtime':
+            raise ValueError('invalid arguments')
+        return BridgeOptions(runtime=_checked_runtime_dir(args[2]),
+                             list_devices=True)
+    if args[0] != '--gguf' or len(args) < 2 or len(args) % 2 != 0:
+        raise ValueError('invalid arguments')
+    options = BridgeOptions(gguf=args[1])
+    seen = set()
+    for index in range(2, len(args), 2):
+        key, value = args[index], args[index + 1]
+        if key in seen:
+            raise ValueError('duplicate option')
+        seen.add(key)
+        if key == '--runtime':
+            options.runtime = _checked_runtime_dir(value)
+        elif key == '--gpu-layers':
+            if value in GPU_LAYER_WORDS:
+                options.gpu_layers = value
+            else:
+                options.gpu_layers = str(_checked_int(value, (0, 999)))
+        elif key == '--ctx-size':
+            options.ctx_size = _checked_int(value, CTX_SIZE_RANGE)
+        elif key == '--predict':
+            options.predict = _checked_int(value, PREDICT_RANGE)
+        else:
+            raise ValueError('unknown option')
+    return options
 
 
 def validate_clean_manuscript(raw: str) -> str:
@@ -181,7 +278,9 @@ def native_script_failure_category(raw: str) -> str:
 def build_native_command(llama: Path, model: Path, system_prompt: str,
                          prompt: str, prediction_budget: str, *,
                          qwen_crash_recovery: bool = False,
-                         bundled_fixture: bool | None = None) -> list[str]:
+                         bundled_fixture: bool | None = None,
+                         gpu_layers: str | None = None,
+                         ctx_size: int | None = None) -> list[str]:
     """Use noninteractive GGUF completion for all explicitly selected local models.
 
     The separate completion executable avoids llama-cli's chat shell. It
@@ -217,13 +316,26 @@ def build_native_command(llama: Path, model: Path, system_prompt: str,
         # memory-mapping switch. Use it only after observed 0xC0000374,
         # keeping the same GGUF, binary, author text and quality validation.
         common.append('--no-mmap')
+    if ctx_size is not None:
+        # Author-chosen context window (GPU runs can afford more than 4096).
+        if type(ctx_size) is not int or not (
+                CTX_SIZE_RANGE[0] <= ctx_size <= CTX_SIZE_RANGE[1]):
+            raise ValueError('invalid context size')
+        common[common.index('--ctx-size') + 1] = str(ctx_size)
+    if gpu_layers is not None:
+        # Only when the author chose a GPU runtime/option. "auto" lets the
+        # CUDA build fit as many layers as VRAM allows; "0" forces CPU.
+        if gpu_layers not in GPU_LAYER_WORDS and not (
+                gpu_layers.isdecimal() and 0 <= int(gpu_layers) <= 999):
+            raise ValueError('invalid gpu layer setting')
+        common.extend(['--n-gpu-layers', gpu_layers])
     # Every user-approved GGUF now uses exactly the same noninteractive
     # completion executable. The prior non-Qwen fallback launched llama-cli
     # (chat shell), the source of banners and prompt echo in manuscripts.
     # Never guess a GGUF's chat template from its filename: the native
     # executable reads metadata, with strict output screening afterward.
-    completion = llama.with_name('llama-completion.exe')
-    if not completion.is_file():
+    completion = find_completion(llama.parent)
+    if completion is None:
         raise ValueError('non-interactive completion runtime missing')
     if any(token in part for part in (system_prompt, prompt) for token in
            ('<|im_start|>', '<|im_end|>', '<|im_sep|>')):
@@ -237,7 +349,8 @@ def build_native_command(llama: Path, model: Path, system_prompt: str,
 def run_native_with_heap_crash_recovery(
         llama: Path, model: Path, system_prompt: str, scene_prompt: str,
         budget: str, deadline: float, env: dict[str, str], *,
-        runner=None, clock=None, bundled_fixture: bool | None = None) -> str:
+        runner=None, clock=None, bundled_fixture: bool | None = None,
+        gpu_layers: str | None = None, ctx_size: int | None = None) -> str:
     """One bounded same-model retry after Windows heap/access violation.
 
     No fallback model, alternate executable, weaker validation, console echo,
@@ -256,7 +369,8 @@ def run_native_with_heap_crash_recovery(
             timeout=max(1, remaining), check=False)
     command = build_native_command(
         llama, model, system_prompt, scene_prompt, budget,
-        bundled_fixture=bundled_fixture)
+        bundled_fixture=bundled_fixture, gpu_layers=gpu_layers,
+        ctx_size=ctx_size)
     proc = call(command)
     bundled = (model.name == MODEL_NAME
                if bundled_fixture is None else bundled_fixture)
@@ -278,7 +392,8 @@ def run_native_with_heap_crash_recovery(
             and deadline - clock() >= 30):
         safe_command = build_native_command(
             llama, model, system_prompt, scene_prompt, budget,
-            qwen_crash_recovery=True, bundled_fixture=bundled_fixture)
+            qwen_crash_recovery=True, bundled_fixture=bundled_fixture,
+            gpu_layers=gpu_layers, ctx_size=ctx_size)
         proc = call(safe_command)
     if proc.returncode != 0:
         # Numeric exit only; never log model output, private prompt or stderr.
@@ -720,10 +835,34 @@ def main(argv=None) -> int:
             return 0 if proc.returncode == 0 else 2
         except (OSError, subprocess.TimeoutExpired):
             return 2
+    try:
+        options = parse_bridge_arguments(list(args))
+    except (OSError, ValueError):
+        print('INVALID_ARGUMENTS', file=sys.stderr)
+        return 2
+    if options.list_devices:
+        # Show which CPU/GPU devices the selected llama.cpp build detects.
+        # No model, prompt or author data is involved.
+        completion = find_completion(options.runtime)
+        try:
+            proc = subprocess.run(
+                [str(completion), '--list-devices'], cwd=options.runtime,
+                capture_output=True, text=True, encoding='utf-8',
+                errors='replace', timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            print('RUNTIME_START_FAILED', file=sys.stderr)
+            return 2
+        sys.stdout.write(proc.stdout[-4000:])
+        sys.stdout.write(proc.stderr[-4000:])
+        return 0 if proc.returncode == 0 else 2
+    if options.runtime is not None:
+        # Author-selected llama.cpp folder (e.g. the CUDA build for an
+        # NVIDIA GPU). Only llama-completion inside it is launched.
+        llama = options.runtime / 'llama-cli.exe'
     # User may explicitly choose a different local GGUF without replacing or
     # rewriting the public QA model. No shell or network paths are permitted.
-    if len(args) == 2 and args[0] == '--gguf':
-        chosen = args[1]
+    if options.gguf is not None:
+        chosen = options.gguf
         try:
             selected = Path(chosen)
             if (not selected.is_absolute() or chosen.startswith('\\\\')
@@ -742,10 +881,9 @@ def main(argv=None) -> int:
         except (OSError, ValueError):
             print('INVALID_LOCAL_GGUF_SELECTION', file=sys.stderr)
             return 2
-    elif args:
-        print('INVALID_ARGUMENTS', file=sys.stderr)
-        return 2
-    if not llama.is_file() or not model.is_file():
+    runtime_ready = (find_completion(llama.parent) is not None
+                     if options.runtime is not None else llama.is_file())
+    if not runtime_ready or not model.is_file():
         print('MODEL_BUNDLE_MISSING', file=sys.stderr)
         return 2
     stage = 'reading_request'
@@ -798,14 +936,17 @@ def main(argv=None) -> int:
         # Only the packaged DEFAULT is a smoke fixture. A model explicitly
         # chosen by the author remains their selected writing model even if
         # its filename happens to match the fixture basename.
-        is_bundled_qa_model = (not args and model.name == MODEL_NAME)
+        is_bundled_qa_model = (options.gguf is None and model.name == MODEL_NAME)
         is_selected_longform_model = not is_bundled_qa_model
         prediction_budget = '384' if is_bundled_qa_model else '768'
+        if options.predict is not None and not is_bundled_qa_model:
+            prediction_budget = str(options.predict)
         native_timeout = (
             bundled_timeout_seconds(arm64_host=windows_native_arm64())
             if is_bundled_qa_model else 1400)
         command = build_native_command(
-            llama, model, system_prompt, prompt, prediction_budget)
+            llama, model, system_prompt, prompt, prediction_budget,
+            gpu_layers=options.gpu_layers, ctx_size=options.ctx_size)
         env = {k: os.environ[k] for k in
                ('SYSTEMROOT', 'WINDIR', 'PATH', 'TEMP', 'TMP') if k in os.environ}
         env['PATH'] = str(llama.parent) + os.pathsep + env.get('PATH', '')
@@ -819,7 +960,8 @@ def main(argv=None) -> int:
                 llama, model, system_prompt, scene_prompt,
                 budget_override if budget_override is not None else prediction_budget,
                 bounded_deadline, env,
-                bundled_fixture=is_bundled_qa_model)
+                bundled_fixture=is_bundled_qa_model,
+                gpu_layers=options.gpu_layers, ctx_size=options.ctx_size)
         stage = 'native_inference'
         try:
             raw_draft = invoke_native(prompt, deadline - time.monotonic())
