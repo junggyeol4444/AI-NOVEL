@@ -148,6 +148,7 @@ def craft_metrics(text: str) -> dict:
     para_sizes = [nonspace(p) for p in paras] or [0]
     return {
         'nonspace_chars': nonspace(text),
+        'script_lines': script_line_count(text),
         'ai_tells': tells,
         'ai_tells_per_1000': round(sum(tells.values()) * 1000 / size, 2),
         'repeated_sentence_share': round(repeated, 3),
@@ -172,6 +173,8 @@ def craft_score(text: str) -> float:
     # 웹소설은 짧은 문단 위주
     score -= min(12.0, max(0.0, m['avg_paragraph_chars'] - 90.0) / 10.0)
     score -= min(8.0, m['long_paragraphs'] * 1.0)
+    # 대본 형식("이름: 대사")은 웹소설 원고가 아님
+    score -= min(30.0, m['script_lines'] * 5.0)
     # 대사가 전혀 없거나 대사만 있는 원고 감점
     dialogue = m['dialogue_share']
     if dialogue < 0.08:
@@ -212,6 +215,77 @@ def ending_hook_score(text: str) -> float:
     if nonspace(last) > 200:
         score -= 2.0
     return max(0.0, min(10.0, score))
+
+
+# ---------------------------------------------------------------------------
+# 3-1. 모델 출력 정리 (실제 Qwen2.5-1.5B 출력에서 확인한 문제들)
+#   - "제목: ..." / "# ..." 머리줄, **굵게** 마크다운
+#   - "**이름:** 대사" 같은 대본 형식
+#   - 출력 한도에 걸려 문장 중간에서 끊긴 끝부분
+#   - 앞에서 한 대사·문장을 그대로 되풀이하는 이어쓰기
+# 내용은 바꾸지 않고, 원고가 아닌 표식만 지우거나 덩어리째 거부합니다.
+# ---------------------------------------------------------------------------
+
+_HEADING_LINE = re.compile(r'^\s*(?:#{1,6}\s.*|(?:제목|소제목|챕터|chapter)\s*[:：].*)$',
+                           re.I | re.M)
+_MARKDOWN = re.compile(r'\*\*|__|^\s*[-*]\s+(?=\S)', re.M)
+_SCRIPT_LINE = re.compile(r'^\s*[가-힣A-Za-z][가-힣A-Za-z ]{0,11}\s*[:：]\s*\S', re.M)
+
+
+def clean_generated(text: str) -> str:
+    """원고가 아닌 표식(머리줄, 마크다운)만 제거합니다."""
+    cleaned = _HEADING_LINE.sub('', text)
+    cleaned = _MARKDOWN.sub('', cleaned)
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+    return cleaned.strip()
+
+
+def script_line_count(text: str) -> int:
+    """'진하운: 대사' 처럼 대본 형식으로 쓴 줄 수."""
+    return len(_SCRIPT_LINE.findall(text.replace('**', '')))
+
+
+_SENTENCE_END = re.compile(r'[.!?…](?:["”』」’]+)?')
+
+
+def _is_complete(text: str) -> bool:
+    if text[-1] in '.!?…':
+        return True
+    if text[-1] in '”』」’':
+        return True
+    # ASCII 큰따옴표는 짝이 맞을 때만 닫는 따옴표로 봅니다.
+    return text[-1] == '"' and text.count('"') % 2 == 0
+
+
+def trim_incomplete_tail(text: str) -> str:
+    """문장 중간에서 끊긴 마지막 조각을 잘라냅니다. 끝맺은 문장이 없으면 그대로."""
+    stripped = text.rstrip()
+    if not stripped or _is_complete(stripped):
+        return stripped
+    ends = list(_SENTENCE_END.finditer(stripped))
+    if not ends:
+        return stripped
+    return stripped[:ends[-1].end()].rstrip()
+
+
+def _units(text: str) -> list[str]:
+    return [u for u in (_NON_LETTERS.sub('', s) for s in sentences(text))
+            if len(u) >= 8]
+
+
+def is_repetition_loop(addition: str, manuscript: str,
+                       threshold: float = 0.34) -> bool:
+    """새 덩어리의 문장 중 threshold 이상이 이미 원고(또는 자기 안)에 있으면 반복."""
+    units = _units(addition)
+    if not units:
+        return False
+    earlier = set(_units(manuscript))
+    seen, repeated = set(), 0
+    for unit in units:
+        if unit in earlier or unit in seen:
+            repeated += 1
+        seen.add(unit)
+    return repeated / len(units) >= threshold
 
 
 # ---------------------------------------------------------------------------

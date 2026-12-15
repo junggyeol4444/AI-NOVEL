@@ -610,7 +610,7 @@ def retry_qwen_korean_text(prompt: str, *, first_error: ValueError,
 def continue_korean_scene(draft: str, *, original_prompt: str, target_chars: int,
                           invoke, deadline: float, clock=time.monotonic,
                           retry_invalid=None,
-                          short_retry_limit=0) -> str:
+                          short_retry_limit=0, reject_addition=None) -> str:
     """Continue real native model prose if a requested scene ends prematurely.
 
     No synthetic padding, translation, invented facts, prompt leaks or approvals.
@@ -711,7 +711,8 @@ def continue_korean_scene(draft: str, *, original_prompt: str, target_chars: int
         # nonduplicated fragments, then apply the original >=80 threshold
         # to the combined real text before it reaches the preview.
         candidate = staged_short + ('\n\n' if staged_short else '') + addition
-        if repeats_existing_passage(candidate, draft):
+        if repeats_existing_passage(candidate, draft) or (
+                reject_addition is not None and reject_addition(candidate, draft)):
             staged_short = ''
             if short_retry_limit > 0:
                 short_retry_limit -= 1
@@ -1107,15 +1108,32 @@ def main(argv=None) -> int:
             # Every attempt shares the existing scene deadline. Qwen's
             # heap-corruption-only recovery reuses these EXACT model weights.
             bounded_deadline = min(deadline, time.monotonic() + max(1, timeout))
-            return run_native_with_heap_crash_recovery(
-                llama, model,
-                system_override if system_override is not None else system_prompt,
-                scene_prompt,
-                budget_override if budget_override is not None else prediction_budget,
-                bounded_deadline, env,
-                bundled_fixture=is_bundled_qa_model,
-                gpu_layers=options.gpu_layers, ctx_size=options.ctx_size,
-                reasoning=options.reasoning)
+
+            def run_once(until):
+                return run_native_with_heap_crash_recovery(
+                    llama, model,
+                    system_override if system_override is not None else system_prompt,
+                    scene_prompt,
+                    budget_override if budget_override is not None else prediction_budget,
+                    until, env,
+                    bundled_fixture=is_bundled_qa_model,
+                    gpu_layers=options.gpu_layers, ctx_size=options.ctx_size,
+                    reasoning=options.reasoning)
+            raw = run_once(bounded_deadline)
+            if not craft_on:
+                return raw
+            # Craft mode: drop headings/markdown, cut a sentence left
+            # unfinished by the token limit, and resample once when the
+            # model answers in script form ("이름: 대사").
+            cleaned = prose_craft.trim_incomplete_tail(
+                prose_craft.clean_generated(raw))
+            if (prose_craft.script_line_count(cleaned) >= 2
+                    and bounded_deadline - time.monotonic() > 60):
+                retry = prose_craft.trim_incomplete_tail(
+                    prose_craft.clean_generated(run_once(bounded_deadline)))
+                if prose_craft.script_line_count(retry) < prose_craft.script_line_count(cleaned):
+                    cleaned = retry
+            return cleaned
         stage = 'native_inference'
         try:
             raw_draft = invoke_native(prompt, deadline - time.monotonic())
@@ -1207,7 +1225,14 @@ def main(argv=None) -> int:
                     retry_qwen_korean_text(
                         continuation_prompt, first_error=first_error,
                         invoke=invoke_native, remaining=seconds),
-                short_retry_limit=10)
+                short_retry_limit=10,
+                # Craft mode also rejects continuations that mostly repeat
+                # earlier sentences or switch to script format.
+                reject_addition=(
+                    (lambda addition, so_far:
+                        prose_craft.is_repetition_loop(addition, so_far)
+                        or prose_craft.script_line_count(addition) >= 2)
+                    if craft_on else None))
         # A valid partial native sample is not necessarily a completed
         # user-requested 5000-character scene. Reject the partial as
         # incomplete; never report or silently persist it as success.
@@ -1226,6 +1251,11 @@ def main(argv=None) -> int:
                 draft, build_continuation_context(
                     canon, goal, conflict, place, style_bible, characters),
                 invoke_native, deadline=deadline, target=target)
+            # Do not end the episode mid-sentence, unless cutting the
+            # unfinished fragment would drop it under the length target.
+            trimmed = prose_craft.trim_incomplete_tail(draft)
+            if target is None or prose_craft.nonspace(trimmed) >= (target * 9 + 9) // 10:
+                draft = trimmed
         draft = enforce_actual_scene_target(draft, target)
         response = {'protocol': MODEL_PROTO, 'draft': draft,
                     **scene_identity}

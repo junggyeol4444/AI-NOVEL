@@ -75,6 +75,37 @@ class MetricTests(unittest.TestCase):
         self.assertLess(pc.ending_hook_score(weak), 5)
 
 
+class OutputCleanupTests(unittest.TestCase):
+    """Patterns seen in a real Qwen2.5-1.5B Korean run (2026-12-15)."""
+
+    def test_clean_generated_drops_headings_and_markdown(self):
+        raw = '제목: 취선루의 초식\n\n# 1화\n\n**진하운은** 검을 쥐었다.\n\n"물러서라."'
+        self.assertEqual(pc.clean_generated(raw), '진하운은 검을 쥐었다.\n\n"물러서라."')
+
+    def test_script_format_detected_and_penalised(self):
+        script = ('**진하운:** 왜 저녁까지 기다려야 해?\n\n'
+                  '**위무진:** 백학문의 초식은 강하다.\n\n'
+                  '소연: 그만들 하세요.')
+        self.assertEqual(pc.script_line_count(script), 3)
+        self.assertEqual(pc.script_line_count(CLEAN), 0)
+        self.assertLess(pc.craft_score(script), pc.craft_score(CLEAN) - 15)
+
+    def test_trim_incomplete_tail(self):
+        self.assertEqual(pc.trim_incomplete_tail('검을 뽑았다. "저는 백학문 삼'),
+                         '검을 뽑았다.')
+        self.assertEqual(pc.trim_incomplete_tail('"물러서라."'), '"물러서라."')
+        self.assertEqual(pc.trim_incomplete_tail('끝맺음 없는 조각'), '끝맺음 없는 조각')
+
+    def test_repetition_loop(self):
+        earlier = ('"그럼 네가 왜 이렇게 상대를 괴롭히는 걸까?"\n\n'
+                   '"저의 목적은 검문의 모든 것을 알리는 것입니다."')
+        loop = ('"그럼 네가 왜 이렇게 상대를 괴롭히는 걸까?"\n\n'
+                '"저의 목적은 검문의 모든 것을 알리는 것입니다."\n\n'
+                '진하운이 고개를 저었다.')
+        self.assertTrue(pc.is_repetition_loop(loop, earlier))
+        self.assertFalse(pc.is_repetition_loop('문이 벌컥 열렸다. 낯선 노인이 들어섰다.', earlier))
+
+
 class RevisionRuleTests(unittest.TestCase):
     def test_accepts_better_same_length_keeping_names(self):
         original = AI_LIKE.replace('그는', '진하운은')
@@ -151,6 +182,21 @@ class BridgeCraftTests(unittest.TestCase):
             original, [], lambda *a: CLEAN, deadline=1000, clock=lambda: 0,
             chunk_chars=5000, min_chars=pc.nonspace(original) + 1)
         self.assertEqual(result, original)
+
+    def test_continuation_rejects_repetition_loop(self):
+        start = CLEAN.replace('\n\n', '\n\n') + '\n\n' + ('진하운은 숨을 골랐다. ' * 3)
+        loop_piece = CLEAN
+        calls = []
+
+        def invoke(prompt, timeout):
+            calls.append(1)
+            return loop_piece
+        result = bridge.continue_korean_scene(
+            start, original_prompt='문맥', target_chars=3000, invoke=invoke,
+            deadline=1000, clock=lambda: 0,
+            reject_addition=pc.is_repetition_loop)
+        self.assertEqual(result, start)
+        self.assertGreaterEqual(len(calls), 1)
 
     def test_strengthen_ending(self):
         weak = CLEAN + '\n\n그날 밤 진하운은 조용히 잠이 들었다. 그것은 시작에 불과했다.'
