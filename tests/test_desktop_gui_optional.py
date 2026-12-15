@@ -293,7 +293,15 @@ class ModelApprovalGuiTests(unittest.TestCase):
                 ui._set('draft', '첫 작품의 미저장 가상 원고')
                 ui._set('final_text', '첫 작품의 임시 최종본')
                 ui.approved.setChecked(True)
-                ui.auto_panel.consent.setChecked(True)
+                # Batch approval now also requires a verifiable model launch
+                # lease. No model is configured in this fixture, so stand in
+                # for the lease; this test is about revocation on DB switch.
+                from unittest.mock import patch
+                with patch('ai_novel_factory.desktop.auto_batch_panel.capture_launch_lease',
+                           return_value=object()), patch.object(
+                        ui.auto_panel, '_capture_ai_episode_writing_guidance',
+                        return_value=None):
+                    ui.auto_panel.consent.setChecked(True)
                 self.assertIsNotNone(ui.auto_panel._approved_project)
                 ui._set('db', str(second))
                 self.assertFalse(ui.approved.isChecked())

@@ -71,7 +71,8 @@ class AtomicBatchEpisodeRegression(unittest.TestCase):
         characters = [SimpleNamespace(character_id='abc',name='주인공', personality='신중함', goal='목표',speech_style='말투',secret='',revision=1)]
         chapters = [SimpleNamespace(episode=1, revision=1),
                     SimpleNamespace(episode=250, revision=1)]
-        with patch('ai_novel_factory.auto_novel_run.CharacterStore', FakeCharacters):
+        with patch('ai_novel_factory.auto_novel_run.CharacterStore', FakeCharacters), patch('ai_novel_factory.auto_novel_run.read_saved_author_context',
+                   return_value=__import__('types').SimpleNamespace(source_stamp='saved')):
             before = _auto_author_source_stamp(FakeEpisodes(), 'local.sqlite', 'book', 250)
             self.assertEqual(before, _auto_author_source_stamp(FakeEpisodes(), 'local.sqlite', 'book', 250))
             chapters[0].revision = 2
@@ -100,7 +101,8 @@ class AtomicBatchEpisodeRegression(unittest.TestCase):
         character = SimpleNamespace(character_id='abc',name='인물', personality='성격', goal='목표',speech_style='말투',secret='',revision=1)
         rule = SimpleNamespace(key='mood', value='차분함', revision=1)
         episode = SimpleNamespace(episode=1, revision=12)
-        with patch('ai_novel_factory.auto_novel_run.CharacterStore', FakeCharacters):
+        with patch('ai_novel_factory.auto_novel_run.CharacterStore', FakeCharacters), patch('ai_novel_factory.auto_novel_run.read_saved_author_context',
+                   return_value=__import__('types').SimpleNamespace(source_stamp='saved')):
             stamp = _auto_author_source_stamp(FakeEpisodes(), 'local.sqlite', 'book', 2)
         self.assertEqual(stamp[2], ((1, 12),))
         self.assertEqual((character.name, rule.value, episode.revision), ('인물', '차분함', 12))
@@ -339,7 +341,8 @@ class BatchWiringSourceContract(unittest.TestCase):
     def test_saved_ai_outline_preview_is_not_duplicated_as_author_canon(self):
         batch = BATCH.read_text(encoding='utf-8')
         self.assertIn("{'author', 'ai_story_outline_preview'}", batch)
-        self.assertIn('character_bible = _character_bible_context(characters)', batch)
+        # Character context is now capped to the first 8 characters.
+        self.assertIn('character_bible = _character_bible_context(characters', batch)
 
 
     def test_cross_episode_reuse_is_recorded_as_scope_only_no_auto_approval(self):
@@ -508,7 +511,10 @@ class BatchWiringSourceContract(unittest.TestCase):
         self.assertIn('for slot, scene_text in zip(slots, drafts)', batch)
         self.assertNotIn("f'{outline[:600]}\\n장면 목표: {n}화", batch)
         self.assertIn("('korean_format', 'PASS' if screen.format_gate_pass", batch)
-        self.assertIn("('reference_similarity', 'continuity',", batch)
+        # reference_similarity is recorded separately (NOT_RUN or the real
+        # reference review), and continuity stays NOT_RUN without evidence.
+        self.assertIn("checks.append(('reference_similarity', 'NOT_RUN',", batch)
+        self.assertIn("for category in ('continuity', 'logic', 'timeline',", batch)
         self.assertNotIn('safe.create_episode(project_id, n, plot=outline)', batch)
 
     def test_gui_uses_explicit_qwen_timeout_and_cannot_switch_project(self):
@@ -574,7 +580,8 @@ class BatchWiringSourceContract(unittest.TestCase):
 
     def test_batch_worker_does_not_reveal_private_path_on_system_errors(self):
         gui = GUI.read_text(encoding='utf-8')
-        self.assertIn('except (AutoNovelRunError, LocalModelError)', gui)
+        # Sanitized application errors (now also ReferenceBatchError).
+        self.assertIn('except (AutoNovelRunError, LocalModelError', gui)
         self.assertIn('except (OSError, ValueError):', gui)
         self.assertNotIn("except (ValueError, OSError) as exc:", gui)
 

@@ -47,7 +47,8 @@ class AuthorSnapshotAndContextTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *a): return False
             def list_characters(self, _): return chars
-        with patch('ai_novel_factory.auto_novel_run.CharacterStore', Characters):
+        with patch('ai_novel_factory.auto_novel_run.CharacterStore', Characters), patch('ai_novel_factory.auto_novel_run.read_saved_author_context',
+                   return_value=__import__('types').SimpleNamespace(source_stamp='saved')):
             baseline = _auto_author_source_stamp(Episodes(), 'local.sqlite', 'book', 2)
             self.assertEqual(baseline[2], ((1, 1),))
             project.revision += 1
