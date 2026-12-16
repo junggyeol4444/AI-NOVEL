@@ -571,7 +571,9 @@ def run_auto_novel(
 
         def model(episode_num: int, scene_num: int, context: str,
                   goal: str, conflict: str, place: str, *,
-                  allocated_scene_chars: int | None = None) -> str:
+                  allocated_scene_chars: int | None = None,
+                  purpose: str | None = None,
+                  episode_end: bool | None = None) -> str:
             nonlocal calls
             if should_stop is not None and should_stop():
                 raise InterruptedError()
@@ -612,7 +614,8 @@ def run_auto_novel(
                 safe_text(place)[:1000], character_names,
                 style_bible=safe_text(active_style_bible),
                 target_chars=allocated_scene_chars,
-                genre=genre[:100] or None)
+                genre=genre[:100] or None,
+                purpose=purpose, episode_end=episode_end)
             calls += 1
             draft = draft_scene(request, provider).draft
             if not draft.strip():
@@ -641,7 +644,10 @@ def run_auto_novel(
                     f'({subject}), 주인공 목표와 결말, 주요 Arc 전환점, 세계관을 '
                     '일관되게 기획. 문장·고유명사 복제 금지. 검토 전 초안.',
                     f'{mood} 분위기와 인물 동기를 고려한 전체 갈등',
-                    f'가상의 {genre} 세계')
+                    f'가상의 {genre} 세계',
+                    # Planning text, not episode prose: no web-novel
+                    # prose rules or cliffhanger rewrite in the bridge.
+                    purpose='plan')
             except InterruptedError:
                 return AutoNovelRunReport(
                     through_episode, (), (), (), True, calls)
@@ -837,7 +843,8 @@ def run_auto_novel(
                         n, 1, context,
                         plot_goal,
                         (past_event_evidence + '\n' + f'{mood} 분위기의 갈등과 연속성 유지')[:2000],
-                        f'작품 세계관 ({genre})')
+                        f'작품 세계관 ({genre})',
+                        purpose='plan')
                     record_unapproved_stage(0, outline)
                 else:
                     emit(n, '동일한 이번 실행 승인과 일치한 미검수 플롯 임시 기록 재사용')
@@ -854,6 +861,9 @@ def run_auto_novel(
                     if chosen_episode_outline else ())
                 drafts = []
                 for scene_index, slot in enumerate(slots):
+                    # Only the episode's last scene should end on a hook;
+                    # earlier scenes hand over to the next scene.
+                    is_last_scene = scene_index == len(slots) - 1
                     # Re-select from ALL saved author characters for each
                     # actual scene, including checkpoint-restored scenes.
                     assigned = scene_beats[scene_index]
@@ -945,7 +955,8 @@ def run_auto_novel(
                         scene = model(n, slot.scene_number, scene_context,
                                       scene_goal, scene_evidence,
                                       f'{genre} 작품의 장면',
-                                      allocated_scene_chars=per_scene)
+                                      allocated_scene_chars=per_scene,
+                                      episode_end=is_last_scene)
                         scene_screen = screen_korean_draft(
                             scene, target_chars=per_scene)
                         original_repeat = check_repetition(project_id, n, scene)
@@ -962,7 +973,8 @@ def run_auto_novel(
                                 _native_scene_revision_goal(per_scene),
                                 (scene_evidence + '\n반복 표현을 줄이고 사건·동기·행동을 구체화')[:2000],
                                 f'{genre} 작품의 장면',
-                                allocated_scene_chars=per_scene)
+                                allocated_scene_chars=per_scene,
+                                episode_end=is_last_scene)
                             revised_screen = screen_korean_draft(
                                 revised, target_chars=per_scene)
                             revised_repeat = check_repetition(project_id, n, revised)
@@ -1016,7 +1028,8 @@ def run_auto_novel(
                             '작가 Novel Bible 및 이전 사건의 인과관계를 유지.',
                             (scene_evidence + '\n앞 장면에 이어지는 실제 사건·행동·감정')[:2000],
                             f'{genre} 작품의 이어지는 장면',
-                            allocated_scene_chars=min(10000, max(50, remaining)))
+                            allocated_scene_chars=min(10000, max(50, remaining)),
+                            episode_end=is_last_scene)
                         continuation_calls += 1
                         if (not continuation.strip()
                                 or has_foreign_script_corruption(continuation)):
@@ -1111,7 +1124,8 @@ def run_auto_novel(
                              tuple(drafts), chosen_episode_outline or outline,
                              next_plan=episode_guide.get(n + 1, '')),
                         f'{genre} 작품 세계관의 마지막 장면',
-                        allocated_scene_chars=requested)
+                        allocated_scene_chars=requested,
+                        episode_end=True)
                     continuation_calls += 1
                     if not tail.strip() or has_foreign_script_corruption(tail):
                         break

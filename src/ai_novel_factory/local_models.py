@@ -40,6 +40,12 @@ class SceneDraftRequest:
     target_chars: int | None = None
     # Author-saved genre (e.g. "무협"), used only to pick a genre style guide.
     genre: str | None = None
+    # "plan" for synopsis/plot calls (no web-novel prose rules); None/"scene"
+    # for manuscript prose.
+    purpose: str | None = None
+    # True only for the scene that ends an episode, False for earlier
+    # scenes, None when unknown (single-scene authoring).
+    episode_end: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +107,10 @@ def validate_request(request: SceneDraftRequest) -> None:
     if request.genre is not None and (
             type(request.genre) is not str or len(request.genre) > 100):
         raise LocalModelError('invalid genre')
+    if request.purpose not in (None, 'scene', 'plan'):
+        raise LocalModelError('invalid purpose')
+    if request.episode_end is not None and type(request.episode_end) is not bool:
+        raise LocalModelError('invalid episode_end')
     if request.target_chars is not None and (
             type(request.target_chars) is not int
             or not 1 <= request.target_chars <= 1_000_000):
@@ -125,7 +135,11 @@ def _message(request: SceneDraftRequest) -> dict:
                         **({'target_chars': request.target_chars}
                            if request.target_chars is not None else {}),
                         **({'genre': request.genre}
-                           if request.genre else {})}}
+                           if request.genre else {}),
+                        **({'purpose': request.purpose}
+                           if request.purpose is not None else {}),
+                        **({'episode_end': request.episode_end}
+                           if request.episode_end is not None else {})}}
 
 
 class MockSceneProvider:

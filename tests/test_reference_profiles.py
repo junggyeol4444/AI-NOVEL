@@ -1,6 +1,8 @@
 """Stage 30 profile unit, SQLite persistence, security and offline CLI tests."""
 from __future__ import annotations
 
+import importlib.util
+
 from dataclasses import replace
 import io
 import json
@@ -385,6 +387,10 @@ class ProfileFormatIntegrationTests(unittest.TestCase):
                 from test_import_pipeline import sample_pdf
             except ImportError:
                 self.skipTest('pypdf sample unavailable')
+        # test_import_pipeline imports even without the optional "documents"
+        # extra; it then leaves PdfWriter as None. Skip, do not error.
+        if importlib.util.find_spec('pypdf') is None:
+            self.skipTest('pypdf sample unavailable')
         file = self.root / 'test.pdf'
         file.write_bytes(sample_pdf())
         result = import_reference_profile(file, catalog=self.catalog)

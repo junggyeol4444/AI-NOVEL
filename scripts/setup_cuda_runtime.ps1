@@ -23,6 +23,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1: 진행 표시줄이 큰 파일 다운로드를 크게 느리게 만듭니다.
+$ProgressPreference = 'SilentlyContinue'
+# 오래된 .NET 설정에서도 GitHub(TLS 1.2)에 연결되게 합니다.
+[Net.ServicePointManager]::SecurityProtocol = `
+    [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 # 고정한 llama.cpp 빌드. 바꿀 때는 아래 해시도 같이 바꿔야 합니다.
 $Build = 'b11669'
@@ -34,7 +39,8 @@ $Files = @(
        Sha256 = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6' }
 )
 
-$Destination = [System.IO.Path]::GetFullPath($Destination)
+# 상대 경로는 PowerShell의 현재 위치 기준으로 풉니다.
+$Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 New-Item -ItemType Directory -Force -Path $Destination | Out-Null
 $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("anf-cuda-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $Temp | Out-Null
@@ -58,8 +64,19 @@ try {
 
     Write-Host ''
     Write-Host '설치한 llama.cpp가 인식한 장치 목록:'
-    & $completion --list-devices
+    # llama.cpp는 장치 목록을 stderr로도 씁니다. 이 호출에서는 오류로 멈추지 않게 합니다.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $completion --list-devices 2>&1 | ForEach-Object { Write-Host $_ }
+    $listExit = $LASTEXITCODE
+    $ErrorActionPreference = $previous
     Write-Host ''
+    if ($listExit -ne 0) {
+        Write-Host "주의: 장치 확인이 실패했습니다 (종료 코드 $listExit)."
+        Write-Host 'NVIDIA 드라이버를 최신으로 업데이트한 뒤 아래 명령으로 다시 확인하세요:'
+        Write-Host "  & '$completion' --list-devices"
+        exit 1
+    }
     Write-Host "완료: $Destination"
     Write-Host '위 목록에 CUDA0 (그래픽카드 이름)이 보이면 GPU를 쓸 수 있습니다.'
     Write-Host '보이지 않으면 NVIDIA 드라이버를 최신으로 업데이트한 뒤 다시 확인하세요.'

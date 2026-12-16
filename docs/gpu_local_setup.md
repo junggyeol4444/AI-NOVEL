@@ -77,4 +77,5 @@ ANF_Local_Model.exe --list-devices --runtime "D:\ANF\cuda-runtime"
   `--ctx-size`, `--predict` 인수가 실제 실행 파일까지 전달되는 것을 확인했습니다.
 - 실제 Windows + NVIDIA GPU에서는 아직 실행해 보지 않았습니다.
 - `setup_cuda_runtime.ps1`은 Windows에서 아직 실행해 보지 않았습니다.
+  Windows PowerShell 5.1 기준으로 코드 검토만 했습니다 (진행 표시 끔, TLS 1.2, 상대 경로, 장치 확인 실패 시 종료 코드 1).
   (두 압축 파일의 이름, SHA256, 안에 `llama-completion.exe`와 CUDA DLL이 들어 있는 것은 확인함)

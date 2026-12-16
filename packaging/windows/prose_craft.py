@@ -23,9 +23,12 @@ WEBNOVEL_RULES = (
     '설명이나 요약 대신 인물의 행동, 대사, 감각으로 보여 줍니다. '
     '번역투(~에 대해, ~을 통해, ~하는 것이었다)와 상투적인 감정 표현을 쓰지 않습니다. '
     '같은 단어와 같은 문장 끝맺음을 연달아 반복하지 않습니다. '
-    '교훈, 해설, 다음 화 예고, 작가의 말을 쓰지 않습니다. '
-    '회차의 마지막은 다음 화가 궁금해지는 순간에서 끊습니다.'
+    '교훈, 해설, 다음 화 예고, 작가의 말을 쓰지 않습니다.'
 )
+# 장면이 회차의 끝인지에 따라 하나만 붙입니다 (None = 알 수 없음 → 회차 끝으로 봄).
+EPISODE_END_HINT = '이 장면으로 이번 회차가 끝납니다. 마지막은 다음 화가 궁금해지는 순간에서 끊습니다.'
+SCENE_CONTINUES_HINT = ('이 장면 뒤에 같은 회차의 다음 장면이 이어지므로, '
+                        '회차를 마무리하거나 다음 화 예고처럼 끝내지 않습니다.')
 
 # 장르 키 -> (표시 이름, 별칭, 문체 규칙)
 GENRE_STYLES = {
@@ -53,6 +56,39 @@ GENRE_STYLES = {
 }
 
 
+# 이어쓰기·회차 마무리용 시스템 지시.
+# llama-completion은 모델의 채팅 템플릿으로 시스템/사용자 턴을 나눕니다
+# (llama.cpp b11669 + Qwen2.5에서 --verbose-prompt로 확인). 이어쓰기에서
+# 사용자 턴의 끝은 실제 원고 조각이므로, "이어서 쓰라"는 뜻은 시스템 턴에만 둡니다.
+CONTINUATION_RULE = (
+    '사용자 메시지의 맨 끝은 지금까지 쓴 원고의 마지막 부분입니다. '
+    '그 바로 다음 문장부터 같은 시점과 문체로 이어지는 본문만 씁니다. '
+    '이미 쓴 문장을 되풀이하거나, 제목·회차 번호·요약·설명을 붙이거나, 처음부터 다시 쓰지 않습니다.'
+)
+ENDING_RULE = (
+    '이번에 이어 쓰는 부분으로 이 회차를 마무리합니다. '
+    '장면의 목표를 이루거나 무너뜨리는 결정적인 순간까지 쓰고, '
+    '독자가 다음 화를 바로 열고 싶어지는 대사나 사건에서 끊습니다. '
+    '하루를 정리하거나 교훈·다짐·요약으로 끝내지 않습니다.'
+)
+
+
+def length_rule(target_chars: int | None) -> str:
+    """장면 분량 안내. 첫 생성부터 충분히 전개하도록 시스템 턴에 넣습니다."""
+    if not target_chars or not 300 <= target_chars <= 20000:
+        return ''
+    return (f'이번 장면은 공백 제외 약 {target_chars}자 분량입니다. '
+            '서두르지 말고 행동, 대사, 반응을 하나씩 쌓아 장면을 충분히 전개합니다.')
+
+
+def revision_system(genre) -> str:
+    """고쳐 쓰기용 시스템 지시에도 같은 장르 문체를 유지합니다."""
+    key = resolve_genre(genre) if genre else None
+    if key is None:
+        return REVISION_SYSTEM
+    return REVISION_SYSTEM + ' ' + GENRE_STYLES[key][2]
+
+
 def resolve_genre(value) -> str | None:
     """'무협', '현판(회귀)', 'rofan' 같은 입력을 장르 키로 바꿉니다."""
     if type(value) is not str or not value.strip():
@@ -69,8 +105,10 @@ def resolve_genre(value) -> str | None:
     return best_key
 
 
-def craft_system_prompt(base: str, genre: str | None) -> str:
-    parts = [base.rstrip(), WEBNOVEL_RULES]
+def craft_system_prompt(base: str, genre: str | None,
+                        episode_end: bool | None = None) -> str:
+    parts = [base.rstrip(), WEBNOVEL_RULES,
+             SCENE_CONTINUES_HINT if episode_end is False else EPISODE_END_HINT]
     key = resolve_genre(genre) if genre else None
     if key is not None:
         parts.append(GENRE_STYLES[key][2])

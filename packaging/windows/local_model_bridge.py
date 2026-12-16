@@ -610,7 +610,8 @@ def retry_qwen_korean_text(prompt: str, *, first_error: ValueError,
 def continue_korean_scene(draft: str, *, original_prompt: str, target_chars: int,
                           invoke, deadline: float, clock=time.monotonic,
                           retry_invalid=None,
-                          short_retry_limit=0, reject_addition=None) -> str:
+                          short_retry_limit=0, reject_addition=None,
+                          tail_chars: int = 480) -> str:
     """Continue real native model prose if a requested scene ends prematurely.
 
     No synthetic padding, translation, invented facts, prompt leaks or approvals.
@@ -643,6 +644,9 @@ def continue_korean_scene(draft: str, *, original_prompt: str, target_chars: int
             break
         candidate_context = draft + ('\n\n' + staged_short if staged_short else '')
         previous = candidate_context[-480:].strip()
+        if tail_chars != 480:
+            # Craft mode with a larger context window shows a longer tail.
+            previous = candidate_context[-tail_chars:].strip()
         # Root cause from the real Windows Qwen failure metadata:
         # instructions at the END of the prompt were echoed as generated
         # prose. Put the actual existing manuscript at the very end instead.
@@ -900,7 +904,8 @@ def pick_best_opening(first: str, prompt: str, extra: int, invoke, *,
 
 def revise_manuscript(draft: str, names: list[str], invoke, *,
                       deadline: float, clock=time.monotonic,
-                      chunk_chars: int = 1000, min_chars: int = 0) -> str:
+                      chunk_chars: int = 1000, min_chars: int = 0,
+                      system: str = prose_craft.REVISION_SYSTEM) -> str:
     chunks = prose_craft.split_for_revision(draft, chunk_chars)
     revised = []
     for chunk in chunks:
@@ -914,7 +919,7 @@ def revise_manuscript(draft: str, names: list[str], invoke, *,
         try:
             candidate = _clean_candidate(invoke(
                 prose_craft.revision_prompt(chunk, metrics), remaining,
-                budget, prose_craft.REVISION_SYSTEM))
+                budget, system))
         except (ValueError, subprocess.TimeoutExpired):
             candidate = None
         if candidate is not None and prose_craft.accept_revision(
@@ -1064,14 +1069,37 @@ def main(argv=None) -> int:
         genre = req.get('genre')
         if genre is not None and (type(genre) is not str or len(genre) > 100):
             raise ValueError('invalid genre')
-        craft_on = options.craft == 'on' and options.gguf is not None
+        purpose = req.get('purpose')
+        if purpose not in (None, 'scene', 'plan'):
+            raise ValueError('invalid purpose')
+        episode_end = req.get('episode_end')
+        if episode_end is not None and type(episode_end) is not bool:
+            raise ValueError('invalid episode_end')
+        # Prose craft is for manuscript scenes only: synopsis and plot
+        # outline calls ("plan") keep the plain writer prompt.
+        prose_call = purpose != 'plan'
+        craft_on = (options.craft == 'on' and options.gguf is not None
+                    and prose_call)
         if craft_on and genre is None:
             # Older callers send no genre: look for genre words in the
             # author's own settings (first matching preset wins).
             genre = prose_craft.resolve_genre(canon[:3000] + ' ' + style_bible[:2000])
         if craft_on:
             # Web-novel rules + optional genre style (prose_craft.py).
-            system_prompt = prose_craft.craft_system_prompt(system_prompt, genre)
+            system_prompt = prose_craft.craft_system_prompt(
+                system_prompt, genre, episode_end)
+            # Tell the model the scene length up front (system turn only),
+            # so the first answer develops the scene instead of stopping at
+            # a few hundred characters and leaning on continuation.
+            length_hint = prose_craft.length_rule(requested_scene_target(goal, req))
+            if length_hint:
+                system_prompt += ' ' + length_hint
+        # Continuation/ending calls: same rules plus "continue right after
+        # the manuscript tail" (craft mode only; system turn, never the tail).
+        continuation_system = (system_prompt + ' ' + prose_craft.CONTINUATION_RULE
+                               if craft_on else None)
+        ending_system = (continuation_system + ' ' + prose_craft.ENDING_RULE
+                         if craft_on else None)
         # Keep the previously verified non-interactive Windows runtime path.
         # A longer Qwen scene budget is still subject to the native timeout.
         # Verified against b11624 Windows CPU runtime: the minimal
@@ -1203,7 +1231,7 @@ def main(argv=None) -> int:
             else:
                 raise
         if (is_selected_longform_model and options.candidates > 1
-                and options.gguf is not None):
+                and options.gguf is not None and prose_call):
             # Best-of-N opening: extra independent samples of the SAME prompt
             # and model. Only fully validated real model text is compared;
             # the highest prose_craft score wins. Skipped when time is short.
@@ -1219,8 +1247,19 @@ def main(argv=None) -> int:
             draft = continue_korean_scene(
                 draft, original_prompt=build_continuation_context(
                     canon, goal, conflict, place, style_bible, characters),
-                target_chars=target,
-                invoke=invoke_native, deadline=deadline,
+                # Craft mode writes to the full target (not just the 90%
+                # acceptance floor), leaving room to rewrite a weak ending
+                # or cut an unfinished last sentence without failing.
+                target_chars=(min(10000, (target * 11 + 9) // 10)
+                              if craft_on else target),
+                invoke=(invoke_native if not craft_on else
+                        (lambda scene_prompt, seconds: invoke_native(
+                            scene_prompt, seconds, None, continuation_system))),
+                deadline=deadline,
+                # A larger context (GPU) can show the model more of the
+                # manuscript it is continuing.
+                tail_chars=(1500 if craft_on and (options.ctx_size or 4096) >= 8192
+                            else 480),
                 retry_invalid=lambda continuation_prompt, first_error, seconds:
                     retry_qwen_korean_text(
                         continuation_prompt, first_error=first_error,
@@ -1238,20 +1277,26 @@ def main(argv=None) -> int:
         # incomplete; never report or silently persist it as success.
         stage = 'text_validation'
         draft = enforce_actual_scene_target(draft, target)
-        if is_selected_longform_model and options.revise == 'on':
+        if (is_selected_longform_model and options.revise == 'on'
+                and prose_call):
             # Chunk-by-chunk rewrite by the SAME model; a chunk is replaced
             # only when length, names and the prose_craft score all hold.
             draft = revise_manuscript(
                 draft, characters, invoke_native, deadline=deadline,
-                min_chars=((target * 9 + 9) // 10) if target else 0)
-        if craft_on:
+                min_chars=((target * 9 + 9) // 10) if target else 0,
+                system=prose_craft.revision_system(genre))
+        if craft_on and episode_end is not False:
             # Re-write a weak episode ending (summary/moral/sleep) when time
-            # remains; accept only a stronger hook at full length.
+            # remains; accept only a stronger hook at full length. Scenes in
+            # the middle of an episode (episode_end False) are left alone.
             draft = strengthen_ending(
                 draft, build_continuation_context(
                     canon, goal, conflict, place, style_bible, characters),
-                invoke_native, deadline=deadline, target=target)
-            # Do not end the episode mid-sentence, unless cutting the
+                lambda scene_prompt, seconds: invoke_native(
+                    scene_prompt, seconds, None, ending_system),
+                deadline=deadline, target=target)
+        if craft_on:
+            # Do not end a scene mid-sentence, unless cutting the
             # unfinished fragment would drop it under the length target.
             trimmed = prose_craft.trim_incomplete_tail(draft)
             if target is None or prose_craft.nonspace(trimmed) >= (target * 9 + 9) // 10:
