@@ -102,6 +102,9 @@ class CraftMainFlowTests(unittest.TestCase):
         # GPU options reach llama.cpp.
         self.assertEqual(_arg(calls[0], '--n-gpu-layers'), 'auto')
         self.assertEqual(_arg(calls[0], '--reasoning'), 'off')
+        # Craft mode turns on the DRY repetition sampler.
+        self.assertEqual(_arg(calls[0], '--dry-multiplier'),
+                         dict(zip(pc.DRY_SAMPLING[::2], pc.DRY_SAMPLING[1::2]))['--dry-multiplier'])
         self.assertEqual(Path(calls[0][0]).parent, runtime)
         # 2) Continuations carry the continue-right-here rule.
         continuations = [s for s in systems[1:] if pc.CONTINUATION_RULE in s
@@ -140,6 +143,7 @@ class CraftMainFlowTests(unittest.TestCase):
         self.assertNotIn(pc.WEBNOVEL_RULES, system)
         self.assertNotIn(pc.CONTINUATION_RULE, system)
         self.assertNotIn('--n-gpu-layers', calls[0])
+        self.assertNotIn('--dry-multiplier', calls[0])
 
 
 class CraftCallKindTests(unittest.TestCase):
@@ -208,6 +212,42 @@ class CraftCallKindTests(unittest.TestCase):
                 code, systems = self._run(extra, Path(tmp))
                 self.assertNotEqual(code, 0)
                 self.assertEqual(systems, [])
+
+
+class CraftResampleTests(unittest.TestCase):
+    def test_self_repeating_first_draft_is_resampled(self):
+        payload = {
+            'protocol': bridge.MODEL_PROTO, 'task': 'scene_draft',
+            'request': {
+                'project_id': 'loop', 'episode_number': 1, 'scene_number': 1,
+                'novel_bible': '등불 마을', 'scene_goal': '우물을 조사한다',
+                'scene_conflict': '막는 사람들', 'scene_location': '우물가',
+                'characters': ['하윤'], 'style_bible': ''}}
+        loop_text = '\n\n'.join(['하윤은 우물가에서 오래도록 서성이며 생각에 잠겼다. 그녀는 다시 고개를 들었다.'] * 2
+                                + ['하윤은 다른 길을 찾으려 애썼지만 결국 우물가로 돌아왔다. 그녀는 다시 고개를 들었다.'] * 2)
+        good = ('하윤은 우물 뚜껑에 손을 얹었다.\n\n'
+                '"누가 이걸 잠가 놨지?"\n\n'
+                '등 뒤에서 마을 촌장이 헛기침을 했다. 하윤은 돌아보지 않았다.')
+        outputs = iter([loop_text, good])
+        calls = []
+
+        def fake_native(command, **_kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, next(outputs), '')
+
+        with TemporaryDirectory() as tmp:
+            runtime, model = CraftMainFlowTests._fixture(None, Path(tmp))
+            source = SimpleNamespace(buffer=io.BytesIO(
+                json.dumps(payload, ensure_ascii=False).encode('utf-8')))
+            target = SimpleNamespace(buffer=io.BytesIO())
+            with patch.object(bridge.subprocess, 'run', side_effect=fake_native), \
+                    patch.object(sys, 'stdin', source), patch.object(sys, 'stdout', target):
+                code = bridge.main(['--gguf', str(model), '--runtime', str(runtime),
+                                    '--craft', 'on'])
+            draft = json.loads(target.buffer.getvalue().decode('utf-8'))['draft']
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(draft, good)
 
 
 class CraftRuleTextTests(unittest.TestCase):

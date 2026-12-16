@@ -312,7 +312,8 @@ def build_native_command(llama: Path, model: Path, system_prompt: str,
                          bundled_fixture: bool | None = None,
                          gpu_layers: str | None = None,
                          ctx_size: int | None = None,
-                         reasoning: str | None = None) -> list[str]:
+                         reasoning: str | None = None,
+                         dry: bool = False) -> list[str]:
     """Use noninteractive GGUF completion for all explicitly selected local models.
 
     The separate completion executable avoids llama-cli's chat shell. It
@@ -365,6 +366,9 @@ def build_native_command(llama: Path, model: Path, system_prompt: str,
         if reasoning not in REASONING_WORDS:
             raise ValueError('invalid reasoning setting')
         common.extend(['--reasoning', reasoning])
+    if dry:
+        # Craft mode: llama.cpp DRY repetition sampler (prose_craft.py).
+        common.extend(prose_craft.DRY_SAMPLING)
     # Every user-approved GGUF now uses exactly the same noninteractive
     # completion executable. The prior non-Qwen fallback launched llama-cli
     # (chat shell), the source of banners and prompt echo in manuscripts.
@@ -387,7 +391,7 @@ def run_native_with_heap_crash_recovery(
         budget: str, deadline: float, env: dict[str, str], *,
         runner=None, clock=None, bundled_fixture: bool | None = None,
         gpu_layers: str | None = None, ctx_size: int | None = None,
-        reasoning: str | None = None) -> str:
+        reasoning: str | None = None, dry: bool = False) -> str:
     """One bounded same-model retry after Windows heap/access violation.
 
     No fallback model, alternate executable, weaker validation, console echo,
@@ -407,7 +411,7 @@ def run_native_with_heap_crash_recovery(
     command = build_native_command(
         llama, model, system_prompt, scene_prompt, budget,
         bundled_fixture=bundled_fixture, gpu_layers=gpu_layers,
-        ctx_size=ctx_size, reasoning=reasoning)
+        ctx_size=ctx_size, reasoning=reasoning, dry=dry)
     proc = call(command)
     bundled = (model.name == MODEL_NAME
                if bundled_fixture is None else bundled_fixture)
@@ -430,7 +434,8 @@ def run_native_with_heap_crash_recovery(
         safe_command = build_native_command(
             llama, model, system_prompt, scene_prompt, budget,
             qwen_crash_recovery=True, bundled_fixture=bundled_fixture,
-            gpu_layers=gpu_layers, ctx_size=ctx_size, reasoning=reasoning)
+            gpu_layers=gpu_layers, ctx_size=ctx_size, reasoning=reasoning,
+            dry=dry)
         proc = call(safe_command)
     if proc.returncode != 0:
         # Numeric exit only; never log model output, private prompt or stderr.
@@ -1146,21 +1151,33 @@ def main(argv=None) -> int:
                     until, env,
                     bundled_fixture=is_bundled_qa_model,
                     gpu_layers=options.gpu_layers, ctx_size=options.ctx_size,
-                    reasoning=options.reasoning)
+                    reasoning=options.reasoning, dry=craft_on)
             raw = run_once(bounded_deadline)
             if not craft_on:
                 return raw
             # Craft mode: drop headings/markdown, cut a sentence left
             # unfinished by the token limit, and resample once when the
             # model answers in script form ("이름: 대사").
-            cleaned = prose_craft.trim_incomplete_tail(
-                prose_craft.clean_generated(raw))
-            if (prose_craft.script_line_count(cleaned) >= 2
-                    and bounded_deadline - time.monotonic() > 60):
-                retry = prose_craft.trim_incomplete_tail(
-                    prose_craft.clean_generated(run_once(bounded_deadline)))
-                if prose_craft.script_line_count(retry) < prose_craft.script_line_count(cleaned):
-                    cleaned = retry
+            def tidy(text):
+                # Headings/markdown out, verbatim repeated paragraphs out,
+                # unfinished last sentence out. No new words are added.
+                return prose_craft.trim_incomplete_tail(
+                    prose_craft.drop_repeated_paragraphs(
+                        prose_craft.clean_generated(text)))
+
+            def flaws(text):
+                # Judged before duplicate paragraphs are removed, so a
+                # sample that looped is still recognised as a loop.
+                plain = prose_craft.clean_generated(text)
+                return (prose_craft.script_line_count(plain) >= 2,
+                        prose_craft.is_repetition_loop(plain, ''))
+            first_flaws = flaws(raw)
+            cleaned = tidy(raw)
+            if any(first_flaws) and bounded_deadline - time.monotonic() > 60:
+                # Script form or a self-repeating loop: one fresh sample.
+                retry_raw = run_once(bounded_deadline)
+                if sum(flaws(retry_raw)) < sum(first_flaws):
+                    cleaned = tidy(retry_raw)
             return cleaned
         stage = 'native_inference'
         try:
@@ -1296,9 +1313,11 @@ def main(argv=None) -> int:
                     scene_prompt, seconds, None, ending_system),
                 deadline=deadline, target=target)
         if craft_on:
-            # Do not end a scene mid-sentence, unless cutting the
-            # unfinished fragment would drop it under the length target.
-            trimmed = prose_craft.trim_incomplete_tail(draft)
+            # Remove paragraphs that repeat earlier ones across generated
+            # pieces, and do not end a scene mid-sentence -- unless that
+            # would drop the scene under its length target.
+            trimmed = prose_craft.trim_incomplete_tail(
+                prose_craft.drop_repeated_paragraphs(draft))
             if target is None or prose_craft.nonspace(trimmed) >= (target * 9 + 9) // 10:
                 draft = trimmed
         draft = enforce_actual_scene_target(draft, target)

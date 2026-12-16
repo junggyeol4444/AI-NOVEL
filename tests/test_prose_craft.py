@@ -106,6 +106,34 @@ class OutputCleanupTests(unittest.TestCase):
         self.assertFalse(pc.is_repetition_loop('문이 벌컥 열렸다. 낯선 노인이 들어섰다.', earlier))
 
 
+class RepeatAndLatinTests(unittest.TestCase):
+    """2026-12-16 실제 Qwen2.5-1.5B 출력에서 본 패턴."""
+
+    def test_drop_repeated_paragraphs(self):
+        loop = ('진하운은 객잔에서 고군분투하며 자신의 정체를 숨겨야 했다.\n\n'
+                '그런데 그의 심한 고민과 노력은 결국 위기를 불렀다. 그는 상황을 극복하려 애썼다.\n\n'
+                '그러나 그의 심한 고민과 노력은 결국 위기를 불렀다. 그는 상황을 극복하려 애썼다.\n\n'
+                '"네."\n\n"네."\n\n'
+                '그 순간 문이 열렸다.')
+        cleaned = pc.drop_repeated_paragraphs(loop)
+        self.assertEqual(cleaned.count('극복하려 애썼다'), 1)
+        self.assertEqual(cleaned.count('"네."'), 2)        # short lines untouched
+        self.assertTrue(cleaned.endswith('그 순간 문이 열렸다.'))
+        self.assertEqual(pc.drop_repeated_paragraphs(CLEAN), CLEAN)
+
+    def test_latin_words(self):
+        self.assertEqual(pc.latin_word_count('"소연 sister, 이 객잔 주인의 딸이라서"'), 1)
+        self.assertEqual(pc.latin_word_count('S급 헌터가 HP 회복 물약과 VIP 카드를 꺼냈다.'), 0)
+        self.assertLess(pc.craft_score(CLEAN.replace('객잔에서', 'the inn에서')),
+                        pc.craft_score(CLEAN))
+
+    def test_dry_flags_shape(self):
+        flags = dict(zip(pc.DRY_SAMPLING[::2], pc.DRY_SAMPLING[1::2]))
+        self.assertGreater(float(flags['--dry-multiplier']), 0)
+        # llama-completion b11669 rejects "-1" as a value; must be a count.
+        self.assertTrue(flags['--dry-penalty-last-n'].isdecimal())
+
+
 class RevisionRuleTests(unittest.TestCase):
     def test_accepts_better_same_length_keeping_names(self):
         original = AI_LIKE.replace('그는', '진하운은')

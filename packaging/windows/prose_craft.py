@@ -56,6 +56,12 @@ GENRE_STYLES = {
 }
 
 
+# 반복 억제 샘플러(llama.cpp DRY). 2026-12-16 Qwen2.5-1.5B(CPU) 같은 이어쓰기 요청
+# 6회씩 비교: 끔 → 6회 중 5회 앞 내용 반복으로 거부, 켬 → 0회. (작은 실험, 큰 모델 미검증)
+# --dry-penalty-last-n 에 -1 을 주면 llama-completion b11669가 인수로 못 읽어 숫자를 씁니다.
+DRY_SAMPLING = ('--dry-multiplier', '0.8', '--dry-base', '1.75',
+                '--dry-allowed-length', '2', '--dry-penalty-last-n', '2048')
+
 # 이어쓰기·회차 마무리용 시스템 지시.
 # llama-completion은 모델의 채팅 템플릿으로 시스템/사용자 턴을 나눕니다
 # (llama.cpp b11669 + Qwen2.5에서 --verbose-prompt로 확인). 이어쓰기에서
@@ -187,6 +193,7 @@ def craft_metrics(text: str) -> dict:
     return {
         'nonspace_chars': nonspace(text),
         'script_lines': script_line_count(text),
+        'latin_words': latin_word_count(text),
         'ai_tells': tells,
         'ai_tells_per_1000': round(sum(tells.values()) * 1000 / size, 2),
         'repeated_sentence_share': round(repeated, 3),
@@ -213,6 +220,8 @@ def craft_score(text: str) -> float:
     score -= min(8.0, m['long_paragraphs'] * 1.0)
     # 대본 형식("이름: 대사")은 웹소설 원고가 아님
     score -= min(30.0, m['script_lines'] * 5.0)
+    # 한국어 원고에 섞인 영어 단어
+    score -= min(15.0, m['latin_words'] * 3.0)
     # 대사가 전혀 없거나 대사만 있는 원고 감점
     dialogue = m['dialogue_share']
     if dialogue < 0.08:
@@ -306,9 +315,41 @@ def trim_incomplete_tail(text: str) -> str:
     return stripped[:ends[-1].end()].rstrip()
 
 
+def drop_repeated_paragraphs(text: str, threshold: float = 0.8) -> str:
+    """앞 문단을 거의 그대로 되풀이한 문단(문장 80% 이상 중복)을 지웁니다.
+
+    작은 모델이 한 번의 출력 안에서 같은 문단을 여러 번 쓰는 경우를 정리합니다.
+    새 문장을 만들지 않고, 중복 문단만 뺍니다. 짧은 대사(8자 미만)는 건드리지 않습니다.
+    """
+    kept, seen = [], set()
+    for para in paragraphs(text):
+        units = _units(para)
+        if units:
+            repeated = sum(1 for unit in units if unit in seen)
+            if repeated / len(units) >= threshold:
+                continue
+            seen.update(units)
+        kept.append(para)
+    return '\n\n'.join(kept)
+
+
+_LATIN_WORD = re.compile(r'(?<![A-Za-z])[A-Za-z]*[a-z][A-Za-z]{2,}(?![A-Za-z])')
+
+
+def latin_word_count(text: str) -> int:
+    """한국어 원고에 섞인 영어 단어 수 (S급·HP·VIP 같은 대문자 약어는 제외)."""
+    return len(_LATIN_WORD.findall(text))
+
+
+_LEADING_CONJUNCTION = re.compile(
+    r'^(?:그리고|그러나|그런데|하지만|그래서|또한|결국|그러자|그러면|그러니|게다가)')
+
+
 def _units(text: str) -> list[str]:
-    return [u for u in (_NON_LETTERS.sub('', s) for s in sentences(text))
-            if len(u) >= 8]
+    # 첫머리 접속사만 다른 문장("그런데 …" / "그러나 …")도 같은 문장으로 봅니다.
+    units = (_LEADING_CONJUNCTION.sub('', _NON_LETTERS.sub('', s))
+             for s in sentences(text))
+    return [u for u in units if len(u) >= 8]
 
 
 def is_repetition_loop(addition: str, manuscript: str,
