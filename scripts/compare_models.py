@@ -86,7 +86,8 @@ def build_request(scenario: dict, target_chars: int) -> dict:
 def bridge_command(bridge: Path, model: Path, runtime: Path | None,
                    gpu_layers: str, ctx_size: int, predict: int,
                    reasoning: str = 'off', craft: str = 'on',
-                   candidates: int = 1, revise: str = 'off') -> list[str]:
+                   candidates: int = 1, revise: str = 'off',
+                   dry: str = 'on') -> list[str]:
     head = ([sys.executable, str(bridge)] if bridge.suffix.lower() == '.py'
             else [str(bridge)])
     args = ['--gguf', str(model)]
@@ -95,7 +96,7 @@ def bridge_command(bridge: Path, model: Path, runtime: Path | None,
     args += ['--gpu-layers', gpu_layers, '--ctx-size', str(ctx_size),
              '--predict', str(predict), '--reasoning', reasoning,
              '--craft', craft, '--candidates', str(candidates),
-             '--revise', revise]
+             '--revise', revise, '--dry', dry]
     return head + args
 
 
@@ -177,6 +178,8 @@ def main(argv=None) -> int:
                         help='첫 부분 후보 수 (기본 1: 모델 자체 실력 비교)')
     parser.add_argument('--revise', default='off', choices=('on', 'off'),
                         help='조각별 고쳐 쓰기 (기본 off: 모델 자체 실력 비교)')
+    parser.add_argument('--dry', default='on', choices=('on', 'off'),
+                        help='이어쓰기 반복 억제 샘플러 DRY (기본 on). 켜고 끈 결과를 비교해 보세요')
     ns = parser.parse_args(argv)
 
     data = json.loads(Path(ns.scenarios).read_text(encoding='utf-8'))
@@ -199,7 +202,7 @@ def main(argv=None) -> int:
         command = bridge_command(Path(ns.bridge), model, runtime,
                                  ns.gpu_layers, ns.ctx_size, ns.predict,
                                  ns.reasoning, ns.craft, ns.candidates,
-                                 ns.revise)
+                                 ns.revise, ns.dry)
         for scenario in scenarios:
             print(f'[실행] {model.name} / {scenario["genre"]}', flush=True)
             result = run_one(command, build_request(scenario, target))
@@ -219,7 +222,7 @@ def main(argv=None) -> int:
                 'gpu-layers': ns.gpu_layers, 'ctx-size': ns.ctx_size,
                 'predict': ns.predict, 'reasoning': ns.reasoning,
                 'craft': ns.craft, 'candidates': ns.candidates,
-                'revise': ns.revise}
+                'revise': ns.revise, 'dry': ns.dry}
     (out / 'report.txt').write_text(format_report(rows, settings), encoding='utf-8')
     (out / 'report.json').write_text(
         json.dumps(rows, ensure_ascii=False, indent=2), encoding='utf-8')

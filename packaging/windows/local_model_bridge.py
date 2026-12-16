@@ -60,11 +60,12 @@ class BridgeOptions:
     """Parsed, validated command-line options (no author text inside)."""
 
     __slots__ = ('gguf', 'runtime', 'gpu_layers', 'ctx_size', 'predict',
-                 'reasoning', 'craft', 'candidates', 'revise', 'list_devices')
+                 'reasoning', 'craft', 'candidates', 'revise', 'dry',
+                 'list_devices')
 
     def __init__(self, gguf=None, runtime=None, gpu_layers=None,
                  ctx_size=None, predict=None, reasoning=None,
-                 craft='off', candidates=1, revise='off',
+                 craft='off', candidates=1, revise='off', dry='on',
                  list_devices=False):
         self.gguf = gguf
         self.runtime = runtime
@@ -75,6 +76,7 @@ class BridgeOptions:
         self.craft = craft
         self.candidates = candidates
         self.revise = revise
+        self.dry = dry
         self.list_devices = list_devices
 
 
@@ -142,8 +144,9 @@ def parse_bridge_arguments(args: list[str]) -> BridgeOptions:
             if value not in REASONING_WORDS:
                 raise ValueError('invalid reasoning setting')
             options.reasoning = value
-        elif key in ('--craft', '--revise'):
-            # Web-novel style rules / chunk revision pass (prose_craft.py).
+        elif key in ('--craft', '--revise', '--dry'):
+            # Web-novel style rules / chunk revision pass / DRY repetition
+            # sampler for continuations (prose_craft.py).
             if value not in ON_OFF:
                 raise ValueError('invalid on/off setting')
             setattr(options, key[2:], value)
@@ -1137,7 +1140,8 @@ def main(argv=None) -> int:
         deadline = time.monotonic() + native_timeout
         def invoke_native(scene_prompt: str, timeout: float,
                           budget_override: str | None = None,
-                          system_override: str | None = None) -> str:
+                          system_override: str | None = None,
+                          dry: bool = False) -> str:
             # Every attempt shares the existing scene deadline. Qwen's
             # heap-corruption-only recovery reuses these EXACT model weights.
             bounded_deadline = min(deadline, time.monotonic() + max(1, timeout))
@@ -1151,7 +1155,12 @@ def main(argv=None) -> int:
                     until, env,
                     bundled_fixture=is_bundled_qa_model,
                     gpu_layers=options.gpu_layers, ctx_size=options.ctx_size,
-                    reasoning=options.reasoning, dry=craft_on)
+                    # DRY only where it was measured to help: continuing a
+                    # manuscript. First drafts and rewrites must reuse the
+                    # setting's names/phrases; DRY pushed a 1.5B model to
+                    # odd tokens there ("허름한 �客잔", 2026-12-16 run).
+                    reasoning=options.reasoning,
+                    dry=craft_on and dry and options.dry == 'on')
             raw = run_once(bounded_deadline)
             if not craft_on:
                 return raw
@@ -1271,7 +1280,8 @@ def main(argv=None) -> int:
                               if craft_on else target),
                 invoke=(invoke_native if not craft_on else
                         (lambda scene_prompt, seconds: invoke_native(
-                            scene_prompt, seconds, None, continuation_system))),
+                            scene_prompt, seconds, None, continuation_system,
+                            dry=True))),
                 deadline=deadline,
                 # A larger context (GPU) can show the model more of the
                 # manuscript it is continuing.
@@ -1310,7 +1320,7 @@ def main(argv=None) -> int:
                 draft, build_continuation_context(
                     canon, goal, conflict, place, style_bible, characters),
                 lambda scene_prompt, seconds: invoke_native(
-                    scene_prompt, seconds, None, ending_system),
+                    scene_prompt, seconds, None, ending_system, dry=True),
                 deadline=deadline, target=target)
         if craft_on:
             # Remove paragraphs that repeat earlier ones across generated

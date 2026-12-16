@@ -58,6 +58,8 @@ GENRE_STYLES = {
 
 # 반복 억제 샘플러(llama.cpp DRY). 2026-12-16 Qwen2.5-1.5B(CPU) 같은 이어쓰기 요청
 # 6회씩 비교: 끔 → 6회 중 5회 앞 내용 반복으로 거부, 켬 → 0회. (작은 실험, 큰 모델 미검증)
+# 이어쓰기·회차 끝 다시 쓰기에만 씁니다. 첫 생성에 켰을 때 설정 문구("허름한 객잔")를
+# 피하려다 한자가 섞인 출력이 나와 첫 생성·고쳐 쓰기에서는 끕니다.
 # --dry-penalty-last-n 에 -1 을 주면 llama-completion b11669가 인수로 못 읽어 숫자를 씁니다.
 DRY_SAMPLING = ('--dry-multiplier', '0.8', '--dry-base', '1.75',
                 '--dry-allowed-length', '2', '--dry-penalty-last-n', '2048')

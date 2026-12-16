@@ -48,6 +48,7 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_cuda_runtime.ps1 -Destina
 | `--craft` | 웹소설 문체·장르 규칙, 약한 회차 끝 다시 쓰기 | `on`, `off` | `on` |
 | `--candidates` | 첫 부분을 몇 개 써서 가장 나은 것을 고를지 | 1~4 | 2 |
 | `--revise` | 1,000자 조각별 고쳐 쓰기 | `on`, `off` | `on` |
+| `--dry` | 이어쓰기 반복 억제 샘플러(DRY) | `on`, `off` | `on` (따로 적지 않아도 켜짐) |
 
 - `--candidates`, `--revise`는 시간이 더 듭니다. 장면 제한 시간(1,400초) 안에서 시간이 모자라면 자동으로 건너뜁니다.
 

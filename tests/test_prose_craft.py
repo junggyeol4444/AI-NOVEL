@@ -164,7 +164,11 @@ class BridgeCraftTests(unittest.TestCase):
              '--revise', 'on'])
         self.assertEqual((options.craft, options.candidates, options.revise),
                          ('on', 3, 'on'))
-        for bad in (['--candidates', '5'], ['--craft', 'yes'], ['--revise', '1']):
+        self.assertEqual(options.dry, 'on')                       # default
+        self.assertEqual(bridge.parse_bridge_arguments(
+            ['--gguf', 'x.gguf', '--dry', 'off']).dry, 'off')
+        for bad in (['--candidates', '5'], ['--craft', 'yes'], ['--revise', '1'],
+                    ['--dry', 'maybe']):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     bridge.parse_bridge_arguments(['--gguf', 'x.gguf', *bad])

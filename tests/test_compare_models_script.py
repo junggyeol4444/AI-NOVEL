@@ -33,6 +33,7 @@ class CompareModelsTests(unittest.TestCase):
         self.assertEqual(py[py.index('--reasoning') + 1], 'off')
         self.assertEqual(py[py.index('--craft') + 1], 'on')
         self.assertEqual(py[py.index('--revise') + 1], 'off')
+        self.assertEqual(py[py.index('--dry') + 1], 'on')
         exe = cm.bridge_command(Path('ANF_Local_Model.exe'), Path('m.gguf'),
                                 None, '0', 4096, 512)
         self.assertEqual(exe[:2], ['ANF_Local_Model.exe', '--gguf'])

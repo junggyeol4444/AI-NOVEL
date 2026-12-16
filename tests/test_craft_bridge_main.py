@@ -102,9 +102,13 @@ class CraftMainFlowTests(unittest.TestCase):
         # GPU options reach llama.cpp.
         self.assertEqual(_arg(calls[0], '--n-gpu-layers'), 'auto')
         self.assertEqual(_arg(calls[0], '--reasoning'), 'off')
-        # Craft mode turns on the DRY repetition sampler.
-        self.assertEqual(_arg(calls[0], '--dry-multiplier'),
-                         dict(zip(pc.DRY_SAMPLING[::2], pc.DRY_SAMPLING[1::2]))['--dry-multiplier'])
+        # DRY repetition sampler: continuations and ending only, never the
+        # first draft (it must reuse the setting's names and phrases).
+        self.assertNotIn('--dry-multiplier', calls[0])
+        dry_value = dict(zip(pc.DRY_SAMPLING[::2], pc.DRY_SAMPLING[1::2]))['--dry-multiplier']
+        for command, system in zip(calls[1:], systems[1:]):
+            if pc.CONTINUATION_RULE in system:
+                self.assertEqual(_arg(command, '--dry-multiplier'), dry_value)
         self.assertEqual(Path(calls[0][0]).parent, runtime)
         # 2) Continuations carry the continue-right-here rule.
         continuations = [s for s in systems[1:] if pc.CONTINUATION_RULE in s
@@ -248,6 +252,41 @@ class CraftResampleTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(calls), 2)
         self.assertEqual(draft, good)
+
+
+class DryOffTests(unittest.TestCase):
+    def test_dry_off_removes_sampler_from_continuations(self):
+        payload = {
+            'protocol': bridge.MODEL_PROTO, 'task': 'scene_draft',
+            'request': {
+                'project_id': 'dryoff', 'episode_number': 1, 'scene_number': 1,
+                'novel_bible': '청운검문', 'scene_goal': '객잔에서 맞선다',
+                'scene_conflict': '정체를 숨긴다', 'scene_location': '객잔',
+                'characters': ['진하운'], 'style_bible': '', 'target_chars': 1000}}
+        calls = []
+        counter = iter(range(1, 1000))
+
+        def fake_native(command, **_kwargs):
+            calls.append(list(command))
+            n = next(counter)
+            place = PLACES[n % len(PLACES)]
+            return subprocess.CompletedProcess(command, 0, (
+                f'진하운은 {place}에서 {n}번째로 검을 고쳐 쥐었다. 바람이 {n}번 처마를 흔들었다.\n\n'
+                f'"{n}번째 경고다, {place}에서 기다려라." 진하운이 낮게 말했다.\n\n'
+                f'객잔 안의 등불 {n}개가 한꺼번에 흔들렸다.'), '')
+
+        with TemporaryDirectory() as tmp:
+            runtime, model = CraftMainFlowTests._fixture(None, Path(tmp))
+            source = SimpleNamespace(buffer=io.BytesIO(
+                json.dumps(payload, ensure_ascii=False).encode('utf-8')))
+            target = SimpleNamespace(buffer=io.BytesIO())
+            with patch.object(bridge.subprocess, 'run', side_effect=fake_native), \
+                    patch.object(sys, 'stdin', source), patch.object(sys, 'stdout', target):
+                code = bridge.main(['--gguf', str(model), '--runtime', str(runtime),
+                                    '--craft', 'on', '--dry', 'off'])
+        self.assertEqual(code, 0)
+        self.assertGreater(len(calls), 1)
+        self.assertTrue(all('--dry-multiplier' not in c for c in calls))
 
 
 class CraftRuleTextTests(unittest.TestCase):
